@@ -17,3 +17,9 @@ build/
 .DS_Store
 
 .venv-aml/
+
+# Shiguang local service data
+shiguang-clients.json
+*.sqlite-*
+*.sqlite3-*
+*.db-*

@@ -26,6 +26,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+shiguang = ["mcp==1.29.0", "uvicorn>=0.31,<1", "pydantic>=2.11,<3", "httpx>=0.28,<1"]
 dev = ["pytest>=8"]
 jev = ["requests>=2.32,<3"]
 
