@@ -1,0 +1,69 @@
+{
+  "store": "ShiguangStore",
+  "sqlite": "3.53.1",
+  "checks": {
+    "中文首位": {
+      "pass": true,
+      "evidence": [
+        1,
+        2
+      ]
+    },
+    "改写提问": {
+      "pass": true,
+      "evidence": [
+        1
+      ]
+    },
+    "无关问题": {
+      "pass": true,
+      "evidence": []
+    },
+    "人物到事件再到物品": {
+      "pass": true,
+      "evidence": {
+        "direct": [
+          3
+        ],
+        "linked": [
+          3,
+          4,
+          5
+        ]
+      }
+    },
+    "更新保留历史": {
+      "pass": true,
+      "evidence": {
+        "current": [
+          8
+        ],
+        "old": "superseded"
+      }
+    },
+    "连续重复": {
+      "pass": true,
+      "evidence": 8
+    },
+    "恢复原偏好": {
+      "pass": true,
+      "evidence": {
+        "ids": [
+          7,
+          8,
+          9
+        ],
+        "current": [
+          9
+        ]
+      }
+    },
+    "跨进程重开": {
+      "pass": true,
+      "evidence": [
+        1,
+        2
+      ]
+    }
+  }
+}
