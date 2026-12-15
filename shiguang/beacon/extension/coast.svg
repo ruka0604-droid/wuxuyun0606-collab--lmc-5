@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="352" height="150" viewBox="0 0 352 150">
+<defs>
+ <linearGradient id="dusk" x2="0.2" y2="1"><stop stop-color="#142e46"/><stop offset=".62" stop-color="#416785"/><stop offset=".82" stop-color="#e1aa80"/><stop offset="1" stop-color="#347485"/></linearGradient>
+ <linearGradient id="veil"><stop stop-color="#132f40"/><stop offset=".45" stop-color="#173448" stop-opacity=".94"/><stop offset=".74" stop-color="#193745" stop-opacity="0"/></linearGradient>
+ <linearGradient id="t"><stop stop-color="#fff3ce"/><stop offset=".5" stop-color="#c6c8bb"/><stop offset=".51" stop-color="#688898"/><stop offset="1" stop-color="#4e6371"/></linearGradient>
+</defs>
+<path fill="url(#dusk)" d="M0 0H352V150H0Z"/>
+<g fill="#ffe7b8"><circle cx="232" cy="20" r=".9"/><circle cx="248" cy="43" r="1.2"/><circle cx="326" cy="34" r=".9"/><circle cx="212" cy="54" r=".8"/><circle cx="299" cy="15" r=".8"/><path d="M315 50l1 3 3 1-3 1-1 3-1-3-3-1 3-1z"/></g>
+<path fill="#ffedcb" d="M249 11a10 10 0 1 0 9 15 11 11 0 0 1-9-15"/>
+<path fill="#f5cda6" opacity=".4" d="M352 85q-35-5-58 2h58M252 90q-18-6-50 0M337 70h-32q20-4 32 0"/>
+<path fill="#496276" d="m168 103 26-10 15 6 14-2 25 9 44-5 60-15v40H150"/>
+<path fill="#20546a" d="M0 105H352V150H0Z"/>
+<path stroke="#e9c69d" stroke-width="1.2" stroke-linecap="round" opacity=".74" d="M204 111h34m-24 9h31m-19-5h18m-33 12h15m-6 6h18m-5 7h16m-2-30h11m-58 27h14"/>
+<path fill="#173849" d="m352 91-35 10-12 7-33-1-18 6-10 12 17 4-13 6 31 15h73z"/>
+<path fill="#0f2b3c" d="m352 118-18-5-28 15-23-1-9 9-21 6-15 8h114"/>
+<path fill="url(#t)" d="M271 56h16l7 55h-30z"/>
+<path fill="#b7664c" d="m269 72 19-9 1 11-21 10zm-3 23 24-11 2 11-27 11z"/>
+<g fill="#152e43"><path d="M268 40h22v16h-22zm-4 14h30v4h-30zm1-14 14-10 14 10z"/><path stroke="#1a3445" stroke-width="2" d="M279 26v8"/><rect x="276" y="99" width="6" height="12" rx="3"/></g>
+<path fill="#91b2b1" d="M271 42h16v9h-16z"/><path stroke="#1c3e51" fill="none" d="M264 53v-5h30v5m-18-12v10m6-10v10"/>
+<path fill="url(#veil)" d="M0 0H352V150H0Z"/>
+</svg>

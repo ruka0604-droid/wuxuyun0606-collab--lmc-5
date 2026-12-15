@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "拾光 · 铃兰灯塔",
+  "version": "0.4.1",
+  "minimum_chrome_version": "120",
+  "description": "由你启动和停止本机拾光，查看只读隧道与测试记录的连接状态。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtjbMxncekIQXeZ3claWJeJSFUHBXIQHhTLBWAg84SaCfwkihUA06rX0YwvhQwY3Q9Lh60FDWnJ+EPH6w3YRsAyZ17vE60gJUdb50JHnoLCv19T7pK3H7xYrpMT18leof0KFh224kt34MP82Lb98DmBi0Qff7VNYYuidGk8Tu66qy74eqsSJZIQ6RWHbb8XFPkYVHnYJkqanDQhrbKt3XSvLCuDRZpxl0Wi77Lg0asXQbhvRZVMJ4nWbo0mzIW2HBdvRsylv3EuDau/kmDzpJTfin7h2AFa9aJVL4SKE9Ssom7LDjLyxn6lujXYuFSA7HvUQIiAewPG4uYLZBm+X+OwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "alarms"
+  ],
+  "action": {
+    "default_title": "拾光 · 点击启动或查看状态",
+    "default_popup": "panel.html",
+    "default_icon": {
+      "16": "off16.png",
+      "32": "off32.png",
+      "48": "off48.png",
+      "128": "off128.png"
+    }
+  },
+  "icons": {
+    "16": "on16.png",
+    "32": "on32.png",
+    "48": "on48.png",
+    "128": "on128.png"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  }
+}
