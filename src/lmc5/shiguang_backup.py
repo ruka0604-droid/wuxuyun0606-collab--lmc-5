@@ -1,11 +1,15 @@
 """Offline encrypted snapshots for small Shiguang databases (POSIX, Python 3.11+)."""
 
 import argparse
+import ctypes
+import errno
 from contextlib import closing
 from getpass import getpass, GetPassWarning
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import sys
 import tempfile
 import warnings
 
@@ -13,7 +17,9 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from .shiguang_service import DATABASE, KEY_FILE, _create_credentials, _private
+from .shiguang_service import (
+    DATABASE, KEY_FILE, STAGING_PREFIX, LocalClients, _create_credentials, _private,
+)
 
 MAGIC = b"SGBAK\x01"
 HEADER = len(MAGIC) + 16 + 12
@@ -49,6 +55,45 @@ def _inspect(raw):
         return _check(db)
 
 
+class DurabilityError(OSError):
+    """The complete destination exists but its parent sync failed."""
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_parent(path):
+    try:
+        _sync_dir(path.parent)
+    except OSError as exc:
+        raise DurabilityError("Published but directory sync failed. Verify before use.") from exc
+
+
+def _rename_exclusive(stage, target):
+    # Plain os.rename can overwrite an empty directory created by another writer.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint]
+        # AT_FDCWD, RENAME_NOREPLACE
+        rc = rename(-100, os.fsencode(stage), -100, os.fsencode(target), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename = libc.renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rc = rename(os.fsencode(stage), os.fsencode(target), 4)  # RENAME_EXCL
+    else:
+        raise OSError(errno.ENOTSUP, "Exclusive directory rename unavailable")
+    if rc:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def _publish(path, data):
     # A hard link publishes a complete file and fails if any destination exists.
     with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
@@ -82,6 +127,7 @@ def backup(home, archive, password):
     header = MAGIC + salt + nonce
     payload = header + _cipher(password, salt).encrypt(nonce, raw, header)
     _publish(archive, payload)
+    _sync_parent(archive)
     return stats
 
 
@@ -97,12 +143,29 @@ def recover(archive, password, target=None):
     raw = cipher.decrypt(header[-12:], data, header)
     stats = _inspect(raw)
     if target is not None:
-        target.mkdir(mode=0o700)
-        _publish(target / DATABASE, raw)
-        with (target / DATABASE).open("rb") as restored:
-            if restored.read(LIMIT + 1) != raw:
-                raise ValueError("Restored file mismatch")
-        _create_credentials(target / KEY_FILE)
+        if "\x00" in os.fspath(target) or target.name.startswith(STAGING_PREFIX):
+            raise ValueError("Reserved restore directory")
+        if os.path.lexists(target):
+            raise FileExistsError("Destination already exists")
+        # A private sibling keeps the rename on the same filesystem. Never
+        # delete a published destination, including on a parent fsync failure.
+        stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=STAGING_PREFIX))
+        try:
+            _publish(stage / DATABASE, raw)
+            with (stage / DATABASE).open("rb") as restored:
+                if restored.read(LIMIT + 1) != raw:
+                    raise ValueError("Restored file mismatch")
+            _create_credentials(stage / KEY_FILE)
+            with (stage / KEY_FILE).open("rb") as credentials:
+                os.fsync(credentials.fileno())
+            LocalClients.validate(stage)
+            _sync_dir(stage)
+            _rename_exclusive(stage, target)
+        except BaseException:
+            if stage.exists():
+                shutil.rmtree(stage)
+            raise
+        _sync_parent(target)
     return stats
 
 
@@ -133,7 +196,15 @@ def main():
         parser.error("Destination exists. Choose a new path.")
     except InvalidTag:
         parser.error("Wrong passphrase or damaged archive")
-    except (OSError, ValueError, sqlite3.Error):
+    except DurabilityError:
+        parser.error("Destination published but sync failed. Verify it before use. Do not overwrite.")
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            parser.error("Storage full. Keep the original, free space and retry with a new path.")
+        if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
+            parser.error("Exclusive publication unavailable. Retry on a supported filesystem.")
+        parser.error("Check paths and permissions. Preserve the original and retry with a new path.")
+    except (ValueError, sqlite3.Error):
         parser.error("Check paths, permissions, passphrase length, size and database integrity")
     print(f"{args.command} OK: rows={stats[0]}, superseded={stats[1]}")
 

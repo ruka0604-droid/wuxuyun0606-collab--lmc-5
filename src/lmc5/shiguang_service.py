@@ -31,6 +31,7 @@ DEFAULT_HOME = Path.home() / ".local" / "share" / "shiguang"
 CLIENTS = ("operit", "chatgpt")
 KEY_FILE = "shiguang-clients.json"
 DATABASE = "memory.sqlite"
+STAGING_PREFIX = ".shiguang-restoring-"
 Key = Annotated[str, Field(min_length=1, max_length=120, pattern=r"^[a-z0-9][a-z0-9._-]*$")]
 RequestID = Annotated[str, Field(min_length=8, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")]
 Version = Annotated[int, Field(strict=True, ge=1, le=9223372036854775807)]
@@ -49,6 +50,8 @@ def _private(path: Path, directory=False):
 
 def initialize(home: Path):
     """Create fresh local credentials only once, never print or overwrite them."""
+    if home.resolve().name.startswith(STAGING_PREFIX):
+        raise ValueError("Reserved restore directory")
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private(home, directory=True)
     keys = home / KEY_FILE
@@ -68,6 +71,12 @@ def _create_credentials(keys: Path):
 
 class LocalClients:
     def __init__(self, home):
+        if home.resolve().name.startswith(STAGING_PREFIX):
+            raise ValueError("Cannot serve a temporary restore directory")
+        self.digests = self.validate(home)
+
+    @staticmethod
+    def validate(home):
         _private(home, directory=True)
         _private(home / KEY_FILE)
         _private(home / DATABASE)
@@ -76,7 +85,7 @@ class LocalClients:
                 or not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", v)
                            for v in keys.values()) or len(set(keys.values())) != len(CLIENTS)):
             raise ValueError("Invalid or duplicate client credentials")
-        self.digests = {k: hashlib.sha256(v.encode()).digest() for k, v in keys.items()}
+        return {k: hashlib.sha256(v.encode()).digest() for k, v in keys.items()}
 
     async def verify_token(self, token: str) -> AccessToken | None:
         digest = hashlib.sha256(token.encode()).digest()
