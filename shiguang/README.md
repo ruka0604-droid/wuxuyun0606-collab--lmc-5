@@ -1,5 +1,7 @@
 # 拾光记忆系统 · SQLite 首轮验证
 
+第三阶段见 [拾光 V0.3 加密备份与恢复交接](RECOVERY.md)。
+
 第二阶段见 [拾光 V0.2 本机记忆服务](SERVICE.md)。以下保留第一阶段的测试记录。
 
 基线为 LMC-5 `01b321bf5a89a9d5d7e70fd9dbeefc515d156a10`。拾光以可选的 [ShiguangStore](../src/lmc5/shiguang.py) 接入，保留上游的 MemoryStore 与 CLI 行为。所有样本均为虚构数据。当前只验证同一台机器上的 SQLite 数据库。ChatGPT 和 Operit 仍需接入经过身份验证的服务。

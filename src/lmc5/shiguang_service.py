@@ -55,11 +55,15 @@ def initialize(home: Path):
     db = home / DATABASE
     if keys.exists() or db.exists():
         raise ValueError("Already initialized or incomplete state. Existing files preserved.")
-    with os.fdopen(os.open(keys, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-        json.dump({name: secrets.token_urlsafe(32) for name in CLIENTS}, f, indent=2)
+    _create_credentials(keys)
     os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     with ShiguangStore(db) as store:
         store.init()
+
+
+def _create_credentials(keys: Path):
+    with os.fdopen(os.open(keys, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump({name: secrets.token_urlsafe(32) for name in CLIENTS}, f, indent=2)
 
 
 class LocalClients:
