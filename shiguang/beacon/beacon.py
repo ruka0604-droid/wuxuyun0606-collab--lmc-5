@@ -16,21 +16,21 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 
 ORIGIN = "chrome-extension://enlacpmacdlgifieaoeegomhpcocnlhb/"
 HOST = "cn.shiguang.beacon"
-UNIT = "shiguang-beacon.service"
 HOME = Path.home()
 ROOT = HOME / "拾光灯塔"
 PY = HOME / ".local/opt/shiguang/v0.2-1c355a2154e1/bin/python"
 BIN = HOME / ".local/opt/shiguang-tunnel-v0.0.23/tunnel-client"
 DATA = HOME / ".local/share/shiguang"
-TOOL = "/usr/bin/secret-tool"
-CTL = "/usr/bin/systemctl"
-ATTRS = ["application", HOST, "profile", "readonly-r3"]
-STATE = Path("/run/user") / str(os.getuid()) / "shiguang-beacon/status"
+RUN = HOME / ".local/share/shiguang-beacon"
+STATE = RUN / "status"
+LOCK = RUN / "service.lock"
+STOP = RUN / "stop"
 STATES = {"off", "start", "unlock", "connect", "online", "reconnect", "proxy", "config",
-          "auth", "limited", "busy", "missing", "fixture", "failed", "manager", "stopping"}
+          "auth", "limited", "busy", "missing", "fixture", "failed", "manager", "stopping", "stalled"}
 
 
 def snapshot(code, local=False, seen=0):
@@ -43,41 +43,76 @@ def report(code, local=False, seen=0):
     tmp.replace(STATE)
 
 
-def manager(*args):
-    return subprocess.run([CTL, "--user", *args, UNIT], capture_output=True,
-                          timeout=6, text=True)
+def setup_run():
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = RUN.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Private run directory required")
+
+
+def session_env():
+    # The desktop unlock dialog and Secret Service need the logged-in user's session.
+    keys = ("DISPLAY","WAYLAND_DISPLAY","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS",
+            "XAUTHORITY","XDG_CURRENT_DESKTOP","XDG_SESSION_TYPE","XDG_CONFIG_HOME")
+    return dict({k:os.environ[k] for k in keys if k in os.environ},
+                HOME=str(HOME), PATH=os.defpath, LANG="C.UTF-8")
+
+
+def spawn(lock):
+    subprocess.Popen(["/usr/bin/python3", "-I", "-B", str(ROOT/"beacon.py"),
+                      "--service", str(lock.fileno())],
+                     cwd=ROOT, env=session_env(), start_new_session=True,
+                     pass_fds=(lock.fileno(),), stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def state_now(running):
+    if not STATE.is_file():
+        return snapshot("start" if running else "off")
+    try:
+        data = json.loads(STATE.read_text())
+        code = data.get("state")
+        age = time.time() - STATE.stat().st_mtime
+        if not running:
+            if age < 300 and code in ("config","proxy","auth","busy","missing","fixture","failed"):
+                return snapshot(code)
+            return snapshot("off")
+        if STOP.exists():
+            return snapshot("stopping")
+        if code not in STATES or age > (160 if code == "unlock" else 35):
+            return snapshot("stalled")
+        seen = data.get("seen")
+        return snapshot(code, data.get("local") is True, seen if type(seen) is int else 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return snapshot("stalled" if running else "off")
 
 
 def dispatch(op):
-    if op not in ("status", "start", "stop"):
+    if op not in ("status","start","stop"):
         return snapshot("failed")
     try:
-        if op == "stop":
-            result = manager("stop", "--no-block")
-            return snapshot("manager" if result.returncode else "stopping")
-        result = manager("show", "-p", "ActiveState", "--value")
-        if result.returncode:
-            return snapshot("manager")
-        mode = result.stdout.strip()
-        if mode in ("inactive", "failed"):
+        setup_run()
+        # Serialize actions, and hand a separate lifetime lock to the worker.
+        # No PID file is trusted and no unrelated process is signalled.
+        with (RUN/"action.lock").open("a") as action, LOCK.open("a") as lock:
+            fcntl.flock(action, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if op == "stop":
+                    STOP.touch(mode=0o600)
+                    return snapshot("stopping")
+                return state_now(True)
+            if op == "stop":
+                STOP.unlink(missing_ok=True)
+                STATE.unlink(missing_ok=True)
+                return snapshot("off")
             if op == "start":
-                if manager("start", "--no-block").returncode:
-                    return snapshot("manager")
+                STOP.unlink(missing_ok=True)
+                report("start")
+                spawn(lock)
                 return snapshot("start")
-            return snapshot("off" if mode == "inactive" else "failed")
-        if mode == "deactivating":
-            return snapshot("stopping")
-        if mode not in ("active", "activating", "reloading"):
-            return snapshot("manager")
-        if not STATE.is_file():
-            return snapshot("start")
-        s = json.loads(STATE.read_text())
-        if s.get("state") not in STATES or time.time() - STATE.stat().st_mtime > (85 if s.get("state") == "unlock" else 30):
-            return snapshot("failed")
-        if op == "start" and s["state"] in ("proxy","auth","busy","missing","fixture","config","failed"):
-            return snapshot("manager" if manager("restart","--no-block").returncode else "start")
-        seen = s.get("seen")
-        return snapshot(s["state"], s.get("local") is True, seen if type(seen) is int else 0)
+            return state_now(False)
     except Exception:
         return snapshot("manager")
 
@@ -111,8 +146,9 @@ def valid(tid, key, port):
 
 
 def lookup():
-    got = subprocess.run([TOOL, "lookup", *ATTRS], capture_output=True, timeout=75, check=True)
-    data = json.loads(got.stdout)
+    sys.path.insert(0, str(ROOT))
+    import pairing
+    data = json.loads(pairing.load())
     if not isinstance(data, list) or len(data) != 3 or not valid(*data):
         raise ValueError
     return data
@@ -255,23 +291,48 @@ def supervise(tmp):
             finish(local)
 
 
+def watch_stop():
+    while not STOP.exists():
+        time.sleep(.25)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def service():
     def stop(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
-    report("start")
-    with tempfile.TemporaryDirectory(prefix="shiguang-", dir="/tmp") as folder:
-        error = supervise(Path(folder))
-    # Keep an actionable reason visible briefly. Do not retry bad credentials.
-    for _ in range(15):
-        report(error)
-        time.sleep(2)
-    return 0
+    threading.Thread(target=watch_stop, daemon=True).start()
+    try:
+        for attempt in range(3):
+            report("start")
+            try:
+                with tempfile.TemporaryDirectory(prefix="shiguang-", dir="/tmp") as folder:
+                    error = supervise(Path(folder))
+                report(error)
+                return 0
+            except Exception:
+                if attempt == 2:
+                    report("failed")
+                    return 1
+                report("reconnect")
+                time.sleep(6 * (attempt + 1))
+    finally:
+        if STOP.exists():
+            report("off")
+
+
+def inherited(fd):
+    actual = os.fstat(fd)
+    if not os.path.samestat(actual, LOCK.stat()) or not stat.S_ISREG(actual.st_mode):
+        return 1
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.set_inheritable(fd, False)
+    return service()
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if len(sys.argv) == 2 and sys.argv[1] == "--service":
-        sys.exit(service())
+    if len(sys.argv) == 3 and sys.argv[1] == "--service":
+        sys.exit(inherited(int(sys.argv[2])))
     sys.exit(native(sys.argv[1] if len(sys.argv) == 2 else "", sys.stdin.buffer, sys.stdout.buffer))

@@ -17,6 +17,7 @@ from unittest import mock
 
 import beacon as b
 import bridge
+import pairing
 
 
 def file_module(file):
@@ -34,8 +35,11 @@ class Beacon(unittest.TestCase):
         self.state = self.home/"status"
         self.patch(b, "STATE", self.state)
         self.patch(b, "ROOT", self.home/"拾光灯塔")
-        self.patch(b, "manager", mock.Mock(return_value=subprocess.CompletedProcess([],0,"inactive")))
-        self.patch(b, "TOOL", "/no-real-keyring")
+        self.patch(b,"RUN",self.home)
+        self.patch(b,"LOCK",self.home/"service.lock")
+        self.patch(b,"STOP",self.home/"stop")
+        self.patch(pairing,"CONFIG",self.home/"private/pairing.json")
+        self.patch(pairing,"TOOL",Path("/no-real-keyring"))
 
     def patch(self, obj, attr, value):
         m = mock.patch.object(obj, attr, value)
@@ -70,37 +74,91 @@ class Beacon(unittest.TestCase):
             self.assertEqual(func.call_count,1)
 
     def test_fixed_commands(self):
-        self.assertEqual(b.dispatch("status")["state"],"off")
-        self.assertEqual(b.dispatch("start")["state"],"start")
-        b.manager.assert_called_with("start","--no-block")
-        self.assertEqual(b.dispatch("stop")["state"],"stopping")
-        b.manager.assert_called_with("stop","--no-block")
-        b.manager.reset_mock()
-        self.assertEqual(b.dispatch("write")["state"],"failed")
-        b.manager.assert_not_called()
+        with mock.patch.object(b,"spawn") as spawn:
+            self.assertEqual(b.dispatch("status")["state"],"off")
+            self.assertEqual(b.dispatch("start")["state"],"start")
+            self.assertEqual(b.dispatch("stop")["state"],"off")
+            self.assertEqual(b.dispatch("write")["state"],"failed")
+            spawn.assert_called_once()
 
     def test_already_running(self):
-        b.manager.return_value.stdout = "active"
-        b.report("online",True,123)
-        self.assertEqual(b.dispatch("start"),b.snapshot("online",True,123))
-        self.assertEqual(b.manager.call_count,1)
-        os.utime(self.state,(1,1))
-        self.assertEqual(b.dispatch("status")["state"],"failed")
+        with b.LOCK.open("a") as fd, mock.patch.object(b,"spawn") as spawn:
+            b.fcntl.flock(fd,b.fcntl.LOCK_EX)
+            b.report("online",True,123)
+            self.assertEqual(b.dispatch("start"),b.snapshot("online",True,123))
+            os.utime(self.state,(1,1))
+            self.assertEqual(b.dispatch("status")["state"],"stalled")
+            self.assertEqual(b.dispatch("stop")["state"],"stopping")
+            self.assertTrue(b.STOP.exists())
+            spawn.assert_not_called()
+        self.assertEqual(b.dispatch("status")["state"],"off")
 
     def test_untrusted_status(self):
-        b.manager.return_value.stdout = "active"
         self.state.write_text('{"state":"online","key":"synthetic","seen":"hidden"}')
-        self.assertEqual(b.dispatch("status"),b.snapshot("online"))
+        self.assertEqual(b.state_now(True),b.snapshot("online"))
+        self.assertEqual(b.dispatch("status"),b.snapshot("off"))
         self.state.write_text('{"state":"never-return-me"}')
-        self.assertEqual(b.dispatch("status"),b.snapshot("failed"))
+        self.assertEqual(b.state_now(True),b.snapshot("stalled"))
 
-    def test_retry_and_manager_error(self):
-        b.manager.return_value.stdout = "active"
+    def test_failed_start(self):
         b.report("proxy")
-        self.assertEqual(b.dispatch("start")["state"],"start")
-        b.manager.assert_called_with("restart","--no-block")
-        b.manager.side_effect=OSError
+        self.assertEqual(b.dispatch("status")["state"],"proxy")
+        with mock.patch.object(b,"spawn",side_effect=OSError):
+            self.assertEqual(b.dispatch("start")["state"],"manager")
+
+    def test_private_location(self):
+        self.home.chmod(0o755)
         self.assertEqual(b.dispatch("start")["state"],"manager")
+        self.assertFalse(b.LOCK.exists())
+
+    def test_desktop_keyring(self):
+        with mock.patch.object(subprocess,"run") as run:
+            run.return_value.stdout = b"(['org.freedesktop.Notifications'],)"
+            self.assertIs(pairing.desktop_keyring(),False)
+            run.return_value.stdout = b"(['org.freedesktop.secrets'],)"
+            self.assertIs(pairing.desktop_keyring(),True)
+            run.side_effect = FileNotFoundError()
+            self.assertIsNone(pairing.desktop_keyring())
+
+    def test_direct_libsecret(self):
+        data = secrets.token_bytes(24)
+        with mock.patch.object(pairing,"child",side_effect=[b"",data,data]) as child:
+            pairing.save("native",data)
+            self.assertEqual(pairing.load(),data)
+            self.assertEqual(child.call_count,3)
+            self.assertNotIn(data,pairing.CONFIG.read_bytes())
+
+    def test_no_downgrade(self):
+        with mock.patch.object(pairing,"child",side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                pairing.save("native",b"synthetic")
+            self.assertFalse(pairing.CONFIG.exists())
+
+    def test_vault(self):
+        phrase=secrets.token_urlsafe(20)
+        data=secrets.token_urlsafe(30).encode()
+        self.patch(pairing,"PY",Path(sys.executable))
+        pairing.save("vault",data,phrase)
+        body=pairing.CONFIG.read_bytes()
+        self.assertFalse(pairing.CONFIG.stat().st_mode & 0o077)
+        self.assertNotIn(phrase.encode(),body)
+        self.assertNotIn(data,body)
+        original=pairing.child
+        for password in (phrase,phrase+"wrong"):
+            def stub(operation,*args,**kwargs):
+                if operation=="prompt":
+                    return password.encode()
+                return original(operation,*args,**kwargs)
+            with mock.patch.object(pairing,"child",side_effect=stub):
+                if password==phrase:
+                    self.assertEqual(pairing.load(),data)
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        pairing.load()
+        with self.assertRaises(subprocess.CalledProcessError):
+            pairing.vault("open",phrase,b"X"*100)
+        pairing.forget()
+        self.assertFalse(pairing.CONFIG.exists())
 
     def test_keyring_roundtrip(self):
         tid = "tunnel_"+"a"*32
@@ -118,7 +176,7 @@ class Beacon(unittest.TestCase):
              mock.patch("getpass.getpass",side_effect=[tid,token]), \
              mock.patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],0,packet)) as cmd, \
              mock.patch("sys.stdout",new_callable=io.StringIO) as log:
-            inst.store()
+            inst.store(["tool"],False)
             self.assertEqual(cmd.call_count,2)
             self.assertEqual(cmd.call_args_list[0].kwargs['input'],packet)
             for call in cmd.call_args_list:
@@ -129,8 +187,7 @@ class Beacon(unittest.TestCase):
         self.patch(b,"HOME",self.home)
         inst = file_module("__main__.py")
         files = {b.ROOT/"beacon.py":b"native", b.ROOT/"extension/manifest.json":b"{}",
-                 inst.HOSTFILE:b"{}",inst.UNITFILE:b"unit"}
-        self.patch(inst,"ctl",mock.Mock(return_value="loaded"))
+                 inst.HOSTFILE:b"{}"}
         data = b"0000"+json.dumps(b.snapshot("off")).encode()
         with mock.patch.object(subprocess,"run",return_value=subprocess.CompletedProcess([],0,data)):
             inst.check_paths(files)

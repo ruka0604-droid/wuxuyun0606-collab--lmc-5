@@ -2,24 +2,25 @@ const $ = id => document.getElementById(id);
 const messages = {
   off:['灯塔已熄灯','点击启动，或下次点灯塔图标直接启动。'],
   start:['正在启动','正在检查本机服务和测试记录。'],
-  unlock:['等待钥匙环','如有系统解锁提示，请在电脑上确认。'],
+  unlock:['等待解锁','请在桌面解锁钥匙环，或输入灯塔口令。'],
   connect:['正在连接','本机服务已启动，等待隧道确认。'],
   reconnect:['正在重连','请保持 FlClash 开启，无需重复启动。'],
   online:['灯塔已点亮','控制连接正常。可在对话里请阿衡读取测试记录。'],
   limited:['请求暂时受限','隧道返回 429，请稍候，避免重复启动。'],
   host:['未连接控制程序','请检查本机安装与扩展 ID，再点刷新。'],
-  manager:['后台服务不可用','请检查当前用户的 systemd 服务与安装状态。'],
-  config:['请检查钥匙环','未读取到有效配置。请解锁钥匙环或重新配对。'],
+  manager:['后台服务不可用','请检查本机控制程序与私人目录权限。'],
+  config:['配对未解锁','请核对解锁口令或钥匙环，再点启动。'],
   proxy:['代理尚未就绪','请先启动 FlClash 并核对混合端口。'],
   auth:['隧道认证失败','请检查隧道和运行密钥，必要时重新配对。'],
   busy:['旧服务仍在运行','请先停止原来的两个终端，再启动灯塔。'],
   missing:['缺少本机组件','请检查 V0.2 运行环境、隧道客户端和文件权限。'],
   fixture:['测试记录不符','未开放隧道。请核对原有两条虚构记录。'],
-  failed:['启动未完成','请检查本机服务。多次失败后等两分钟再试。'],
+  failed:['启动未完成','请检查本机服务、端口和网络。'],
+  stalled:['状态更新超时','请先停止拾光，再尝试启动。'],
   stopping:['正在熄灯','正在停止本次启动的隧道与本机服务。']
 };
 let state='',timer,working=false;
-const running = ['start','unlock','connect','limited','online','reconnect'];
+const running = ['stalled','start','unlock','connect','limited','online','reconnect'];
 function field(name,text,good) {
   $(name).textContent=text;
   $(name).className=good?'good':'';

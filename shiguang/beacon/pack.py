@@ -4,8 +4,8 @@ import zipfile
 import sys
 
 base = Path(__file__).resolve().parent
-target = Path(sys.argv[1]) if len(sys.argv)>1 else Path("Shiguang-Beacon-0.4.1.zip")
-sources = ["__main__.py","beacon.py","bridge.py","shiguang-beacon.service","README.md"]
+target = Path(sys.argv[1]) if len(sys.argv)>1 else Path("Shiguang-Beacon-0.4.2.zip")
+sources = ["__main__.py","beacon.py","bridge.py","pairing.py","README.md"]
 sources += ["extension/"+name for name in ("manifest.json","panel.html","style.css","panel.js","worker.js","coast.svg")]
 sources += [f"extension/{state}{size}.png" for state in ("on","off") for size in (16,32,48,128)]
 with zipfile.ZipFile(target, "x") as z:

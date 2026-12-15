@@ -1,4 +1,4 @@
-"""Isolated CLI walkthrough with a fake credential store and fake user manager only."""
+"""Isolated CLI walkthrough with a fake credential store. No systemd or secret-tool."""
 from pathlib import Path
 import os
 import pexpect
@@ -19,7 +19,6 @@ with tempfile.TemporaryDirectory() as tmp:
         path.write_bytes(b"fixture")
         path.chmod(0o700)
     secret=root/"fake-secret"
-    ctl=root/"fake-ctl"
     secret.write_text("""#!/bin/sh
 case "$1" in
 store) cat > "$HOME/fake-item";;
@@ -27,19 +26,17 @@ lookup) cat "$HOME/fake-item";;
 clear) rm "$HOME/fake-item";;
 esac
 """)
-    ctl.write_text("""#!/bin/sh
-case "$*" in
-*LoadState*) echo loaded;;
-*ActiveState*) echo inactive;;
-esac
-""")
-    for exe in (secret,ctl):
-        exe.chmod(0o700)
+    secret.chmod(0o700)
     pack=root/"trial.zip"
     with zipfile.ZipFile(pack,"w") as z:
-        for path in [Path("__main__.py"), Path("shiguang-beacon.service"),*Path("extension").glob("*"),Path("bridge.py")]:
+        for path in [Path("__main__.py"), Path("beacon.py"),*Path("extension").glob("*"),Path("bridge.py")]:
             z.write(path)
-        z.writestr("beacon.py",Path("beacon.py").read_text().replace("/usr/bin/systemctl",str(ctl)).replace("/usr/bin/secret-tool",str(secret)))
+        z.writestr("pairing.py",Path("pairing.py").read_text()+"""
+def providers(): return ['native']
+def desktop_keyring(): return True
+def native_secret(operation,data):
+    return subprocess.run([str(HOME/'fake-secret'),operation],input=data,capture_output=True,check=True).stdout
+""")
     base=["/usr/bin/python3","-I",str(pack)]
     def run(*args):
         return subprocess.run([*base,*args],env=env,cwd=root,check=True,capture_output=True)

@@ -6,6 +6,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import struct
 import sys
 import tempfile
 import time
@@ -47,43 +48,42 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as proxy:
     proxy.listen()
     testkey="sk-"+secrets.token_urlsafe(24)
     setup=json.dumps(["tunnel_"+"a"*32,testkey,proxy.getsockname()[1]])
-    code="""import sys,pathlib,json
-sys.path.insert(0, str(pathlib.Path.cwd()))
-import beacon as b
-b.STATE=b.HOME/'status'
-config=json.loads(sys.stdin.read())
-b.lookup=lambda:config
-sys.exit(b.service())
-"""
-    child=subprocess.Popen(["/usr/bin/python3","-I","-B","-c",code],cwd=root,
-                           env={"HOME":str(home),"PATH":os.defpath,"LANG":"C.UTF-8"},
-                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    child.stdin.write(setup)
-    child.stdin.close()
+    # Substitute the secret provider only. No tunnel key is written to the installation.
+    (root/"pairing.py").write_text("def load(): return "+repr(setup))
+    host = root/"beacon.py"
+    host.chmod(0o700)
+    env = {"HOME":str(home),"PATH":os.defpath,"LANG":"C.UTF-8"}
+    def request(op):
+        msg=json.dumps({"op":op}).encode()
+        result=subprocess.run([host,b.ORIGIN],input=struct.pack("=I",len(msg))+msg,
+                              cwd=root,env=env,capture_output=True,check=True,timeout=10)
+        assert not result.stderr
+        assert testkey.encode() not in result.stdout
+        assert struct.unpack("=I",result.stdout[:4])[0]==len(result.stdout)-4
+        return json.loads(result.stdout[4:])
+
     try:
-        deadline=time.monotonic()+30
-        while time.monotonic()<deadline:
-            if (home/"error.txt").exists():
-                print((home/"error.txt").read_text()[-800:])
-                raise RuntimeError("Bridge drill failed")
-            assert child.poll() is None, "Supervisor quit"
-            if (home/"status").is_file():
-                state=json.loads((home/"status").read_text())
-                if state['state'] not in ['start','unlock','online','connect']:
-                    raise RuntimeError(state['state'])
-                if state['state']=='online'  and state['seen']:
-                    break
-            time.sleep(.25)
+        assert request("status")["state"]=="off"
+        assert request("start")["state"]=="start"
+        for _ in range(90):
+            state=request("status")
+            if state["state"]=="online" and state["seen"]:
+                break
+            assert state["state"] in ("start","unlock","connect","online","reconnect"),state
+            time.sleep(.22)
         else:
-            raise RuntimeError(state['state'])
+            raise RuntimeError(state["state"])
         assert b.ready(8765) and state["local"]
-        assert testkey not in (home/"status").read_text()
+        assert request("start")["state"]=="online"
+        assert testkey not in (home/".local/share/shiguang-beacon/status").read_text()
+        assert not (home/"error.txt").exists()
     finally:
-        child.terminate()
-        child.wait(timeout=12)
-        stdout,stderr=child.stdout.read(),child.stderr.read()
-        assert testkey not in stdout+stderr
-        if stderr:
-            print(stderr[-800:])
+        assert request("stop")["state"] in ("off","stopping")
+        for _ in range(50):
+            if request("status")["state"]=="off":
+                break
+            time.sleep(.2)
+        else:
+            raise RuntimeError("stop timed out")
     assert not b.ready(8765)
-    print("PASS real service, stdio MCP tools, isolated fake tunnel, read marker, clean stop")
+    print("PASS host handoff, independent service, MCP, mock tunnel, duplicate start, stop")
