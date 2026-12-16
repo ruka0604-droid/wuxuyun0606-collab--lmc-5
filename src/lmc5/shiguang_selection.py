@@ -41,13 +41,14 @@ _SENSITIVE = re.compile(
     r"(?<![0-9])(?:[0-9][().+-]?){9,}|privatekey|https?://|@|sk-|[0-9]{6,}|[a-z0-9_-]{28,}", re.I)
 _CORRECTION = re.compile(
     r"更正|纠正|说错了|弄错了|弄反了|说反了|搞反了|记反了|不是这样|并非如此|"
+    r"(?:收回|撤销|取消)(?:那|这|前|上|我|原|刚|之前|了|批准|授权|保存|记录|$)|我(?:还是|要|想|决定)?收回|"
     r"开玩笑的|随口一说|不对劲|刚才.{0,8}不对|上一句.{0,8}不对|不是真的")
 _REPORTED = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|角色).{0,6}(?:说|提到|写道|告诉我|觉得)|"
     r"[“”「」『』‘’《》\x22]|转述|引用|举例|打个比方")
 _NEGATED = re.compile(
     r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需).{0,12}"
-    r"(?:删除|忘掉|撤回|取消|清除|别记|别存|不要记|更正|说错|弄反|说反)")
+    r"(?:删除|忘掉|撤回|撤销|收回|取消|清除|别记|别存|不要记|更正|说错|弄反|说反)")
 _UNCERTAIN = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|小说里|角色)"
     r"(?:刚刚|曾经|曾|刚才|也)?(?:说|提到|写道|告诉我|觉得)|"
@@ -73,6 +74,29 @@ def _within_scope(slot: str, text: str) -> bool:
 
 _SLOT = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _CLIENTS = ("chatgpt", "operit")
+_PAIRS = {"“": "”", "「": "」", "『": "』", "‘": "’", "《": "》", '"': '"', "'": "'"}
+
+
+def _outside_quotes(text):
+    """Mask nested quotations. Keep boundary markers to separate speakers."""
+    stack, outside = [], []
+    for i, ch in enumerate(text):
+        if (ch in {"'", "’"} and i and i + 1 < len(text)
+                and text[i-1].isascii() and text[i-1].isalpha()
+                and text[i+1].isascii() and text[i+1].isalpha()):
+            if not stack:
+                outside.append(ch)
+        elif stack and ch == stack[-1]:
+            stack.pop()
+            if not stack:
+                outside.append("。")
+        elif ch in _PAIRS:
+            stack.append(_PAIRS[ch])
+        elif ch in _PAIRS.values():
+            return None
+        elif not stack:
+            outside.append(ch)
+    return None if stack else "".join(outside)
 
 
 @dataclass(frozen=True)
@@ -111,11 +135,20 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
     # Recognise mentions before interpreting an instruction. A quotation alone
     # cannot mute a topic. Ambiguous directions only suspend pending approvals.
     control = _PRIVATE.search(compact) or _CORRECTION.search(compact)
-    if control and (_REPORTED.search(compact) or _NEGATED.search(compact)):
-        # Do not let a quote hide a separate instruction outside the quote.
-        if re.search(r"(?:[。!？,，;；”」’]|但是|不过).{0,16}(?:我也|请你|刚才|其实|别记这|更正)", compact):
-            return Choice("pause", "转述与本人意图混合，需核对"), ""
-        return Choice("skip", "转述或否定操作，未改变既有提议"), ""
+    if control:
+        outside = _outside_quotes(compact)
+        if outside is None:
+            return Choice("pause", "引语边界不清，需核对"), ""
+        if outside != compact or _REPORTED.search(compact) or _NEGATED.search(compact):
+            if re.search(r"我说[过的]?[：:]?。.{0,6}(?:是认真的|算数|仍然有效)", outside):
+                return Choice("pause", "需要核对本人引用的指令"), ""
+            clauses = re.split(r"[。!?,;，；]|但是|不过|[但而](?=我)", outside)
+            for clause in clauses:
+                if not (_PRIVATE.search(clause) or _CORRECTION.search(clause)):
+                    continue
+                if not (_REPORTED.search(clause) or _NEGATED.search(clause)):
+                    return Choice("pause", "引语外另有更正或撤回，需核对"), ""
+            return Choice("skip", "转述或否定操作，未改变既有提议"), ""
     if control and re.search(r"[?？]|吗|是否|如果|假设|假如", compact):
         return Choice("pause", "指向不明，需要重新核对"), ""
     if _PRIVATE.search(compact):
