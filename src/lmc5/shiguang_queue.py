@@ -21,7 +21,7 @@ import time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .shiguang import FactConflict, ShiguangStore
-from .shiguang_selection import Choice, select
+from .shiguang_selection import Choice, _needs_target, select
 from .shiguang_guard import Checkpoint
 from .shiguang_policy import Policy
 
@@ -305,8 +305,8 @@ class ReviewQueue:
             if (excerpt and sequence is None and
                     state["blocked"].get(self._fingerprint(slot, excerpt)) == "veto"):
                 return Choice("skip", "先前已拒绝留存")
-            if event in state["seen"] and choice.action != "veto":
-                if (choice.action not in {"pause", "retract"} or
+            if event in state["seen"]:
+                if (choice.action not in {"pause", "retract", "veto"} or
                         state["seen"][event] == choice.action):
                     return Choice("replay", "已消费的事件编号")
             waiting = state["waiting"]
@@ -335,7 +335,7 @@ class ReviewQueue:
             needs_order = (sequence is None and
                            (last is not None or (excerpt and slot in state["barrier"])))
             if (unresolved_control or choice.action == "pause" or needs_order
-                    or (choice.action == "retract" and len(old) > 1)):
+                    or _needs_target(choice.action, text, len(old))):
                 if needs_order and excerpt:
                     # Registration is idempotent by event key, never by content.
                     if event in waiting:
@@ -352,6 +352,13 @@ class ReviewQueue:
                         self._rotate(state, p)
                 if unresolved_control:
                     return Choice("pause", "有待补事件，请核对后明确放弃或停收")
+                # A resolved pause has already invalidated the old tickets.
+                # A transport retry must not undo a later manual reapproval.
+                if not needs_order and old:
+                    if len(state["seen"]) + len(waiting) < _MAX_EVENTS:
+                        state["seen"][event] = choice.action
+                    if sequence is not None:
+                        state["sequence"][slot] = sequence
                 return Choice("pause" if old or needs_order else "skip",
                               "有疑问或顺序不明，暂停并重新核对")
             if event not in waiting and len(state["seen"]) + len(waiting) >= _MAX_EVENTS and excerpt:
@@ -364,6 +371,8 @@ class ReviewQueue:
             if sequence is not None:
                 state["sequence"][slot] = sequence
             if choice.action in {"veto", "retract"}:
+                if any(p["uncertain"] for p in old):
+                    return Choice("uncertain", "仅可核对既有回执，不能确认撤回已投递的内容")
                 if not self._cancel(state, slot, choice.action) and sequence is None and slot not in state["barrier"]:
                     state["barrier"].append(slot)
                 return choice
@@ -387,6 +396,12 @@ class ReviewQueue:
                 expires=state["now"] + _TTL, ready=False, repeated=False, uncertain=False)
             return Choice("review", "同主题候选待选择" if old else cue, choice.category, ticket)
 
+    def cancel(self, ticket):
+        """Host control for one live ticket, including one approved but not sent."""
+        if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{32}", ticket):
+            return Choice("invalid", "无效票据")
+        return self.decide(ticket, approve=False)
+
     def decide(self, ticket, *, approve, hold_overnight=False):
         """Only a host decision on a live ticket may authorise a write."""
         if type(approve) is not bool or type(hold_overnight) is not bool:
@@ -395,11 +410,12 @@ class ReviewQueue:
             p = state["items"].get(ticket)
             if not p:
                 return Choice("invalid", "候选已失效")
+            if p["uncertain"]:
+                return Choice("uncertain" if not approve else "invalid",
+                              "回执待核对，不可再次授权或确认撤回")
             if not approve:
                 del state["items"][ticket]
-                return Choice("rejected", "已移除候选")
-            if p["uncertain"]:
-                return Choice("invalid", "回执待核对，不可再次授权")
+                return Choice("rejected", "已撤回指定的未投递候选")
             if _pending(state, p["slot"]):
                 return Choice("pause", "请先处理该主题的待补事件")
             for other in self._matching(state, p["slot"]):
