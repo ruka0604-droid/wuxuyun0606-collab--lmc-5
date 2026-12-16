@@ -155,6 +155,12 @@ def test_changed_content_invalidates_approval(q, db):
     assert q.deliver_demo(b.ticket, db).action == "invalid"
     assert db.current_fact("lab.fruit") is None
     assert q.decide(b.ticket, approve=False).action == "rejected"
+    # Unordered alternatives are retained for review, never silently reinstated.
+    remaining, = q.items()
+    assert remaining.ticket != a and not remaining.ready
+    assert remaining.content == "我喜欢吃星星果"
+    assert q.deliver_demo(remaining.ticket, db).action == "invalid"
+    assert q.decide(remaining.ticket, approve=False).action == "rejected"
     assert not q.items()
 
 
