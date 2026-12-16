@@ -61,6 +61,10 @@ assert recover(Path('only.sgbak'), sys.stdin.read(), Path('fresh')) == (4, 2)
                    "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
     assert set(clients.values()).isdisjoint(LocalClients(new).digests.values())
     with ShiguangStore(new / DATABASE) as db:
+        # No init/rebuild before checking the restored index.
+        assert db.conn.execute(
+            "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '紫色'"
+        ).fetchone()[0] == 1
         assert rows(db) == expected
         assert db.current_fact("kite").id == base
         assert db.current_fact("planet").content == "星砂岛"
@@ -121,3 +125,63 @@ def test_cli_roundtrip(tmp_path, monkeypatch, capsys):
         assert result.out == f"{args[0]} OK: rows=0, superseded=0\n"
         assert not result.err
     LocalClients(new)
+
+
+def indexed_fixture(home):
+    initialize(home)
+    with ShiguangStore(home / DATABASE) as store:
+        base = None
+        for i, value in enumerate(("amber", "indigo", "amber")):
+            base = store.write_fact(source="fixture", title="虚构灯塔", content=value,
+                                    fact_key="lamp", base_id=base,
+                                    request_id=f"fixture-{i}")[0].id
+        store.log_event(role="user", content="fictional tide", metadata={"test": True})
+
+
+@pytest.mark.parametrize("damage", [
+    "DELETE FROM memories_fts WHERE rowid=2",
+    "UPDATE memories_fts SET content='stale' WHERE rowid=3",
+    "UPDATE memories_fts SET tags=NULL WHERE rowid=1",
+    "INSERT INTO memories_fts(rowid,title) VALUES(99,'extra')",
+    "DELETE FROM events_fts",
+    "UPDATE events_fts SET metadata='{}'",
+    "UPDATE events_fts SET rowid=42",
+    "UPDATE memories_fts SET fact_key='other' WHERE rowid=1",
+])
+def test_index_damage_blocks_backup(tmp_path, damage):
+    home, archive = tmp_path / "source", tmp_path / "copy.sgbak"
+    indexed_fixture(home)
+    with ShiguangStore(home / DATABASE) as store:
+        store.conn.executescript(damage)
+        assert [r[0] for r in store.conn.execute("PRAGMA integrity_check")] == ["ok"]
+    original = (home / DATABASE).read_bytes()
+    with pytest.raises(ValueError, match="index"):
+        backup(home, archive, secrets.token_urlsafe(24))
+    assert not archive.exists()
+    assert (home / DATABASE).read_bytes() == original
+
+
+def test_authenticated_stale_index(tmp_path):
+    from lmc5 import shiguang_backup as b
+
+    home, archive = tmp_path / "source", tmp_path / "old.sgbak"
+    indexed_fixture(home)
+    password = secrets.token_urlsafe(24)
+    assert backup(home, archive, password) == (3, 2)
+    assert recover(archive, password) == (3, 2)
+    # Model an older authenticated archive with a stale historical entry.
+    with ShiguangStore(home / DATABASE) as store:
+        store.conn.execute("UPDATE memories_fts SET content='amber' WHERE rowid=2")
+        store.conn.commit()
+        raw = store.conn.serialize()
+    salt, nonce = os.urandom(16), os.urandom(12)
+    header = b.MAGIC + salt + nonce
+    payload = header + b._cipher(password, salt).encrypt(nonce, raw, header)
+    stale = tmp_path / "stale.sgbak"
+    stale.write_bytes(payload)
+    target = tmp_path / "fresh"
+    for destination in (None, target):
+        with pytest.raises(ValueError, match="index"):
+            recover(stale, password, destination)
+        assert not target.exists()
+        assert stale.read_bytes() == payload

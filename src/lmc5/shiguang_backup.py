@@ -33,12 +33,46 @@ def _cipher(password, salt):
     return AESGCM(kdf.derive(password.encode("utf-8")))
 
 
+class IndexMismatch(ValueError):
+    """A snapshot cannot be trusted for full-text retrieval."""
+
+
+def _check_indexes(db):
+    # Only run on private in-memory copies. FTS5's special INSERT checks
+    # postings against its own content, not against our application tables.
+    try:
+        with db:
+            db.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')")
+            db.execute("INSERT INTO events_fts(events_fts) VALUES('integrity-check')")
+        # Both sides have unique IDs. Equal counts plus a match for each
+        # indexed row prove coverage, including superseded versions.
+        mismatch = db.execute("""
+            SELECT (SELECT count(*) FROM memories) != (SELECT count(*) FROM memories_fts)
+                OR (SELECT count(*) FROM events) != (SELECT count(*) FROM events_fts)
+                OR EXISTS (
+                    SELECT 1 FROM memories_fts f LEFT JOIN memories m ON m.id=f.rowid
+                    WHERE m.id IS NULL OR f.title IS NOT m.title OR f.content IS NOT m.content
+                       OR f.thread IS NOT m.thread OR f.category IS NOT m.category
+                       OR f.tags IS NOT m.tags_json OR f.fact_key IS NOT coalesce(m.fact_key, '')
+                )
+                OR EXISTS (
+                    SELECT 1 FROM events_fts f LEFT JOIN events e ON e.id=f.rowid
+                    WHERE e.id IS NULL OR f.content IS NOT e.content OR f.channel IS NOT e.channel
+                       OR f.role IS NOT e.role OR f.metadata IS NOT e.metadata_json
+                )
+        """).fetchone()[0]
+    except sqlite3.DatabaseError as exc:
+        raise IndexMismatch("Full-text index check failed") from exc
+    if mismatch:
+        raise IndexMismatch("Full-text index differs from source rows")
+
+
 def _check(db):
     if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
             or db.execute("PRAGMA foreign_key_check").fetchone()):
         raise ValueError("Database integrity failure")
     db.execute("SELECT request_id,payload_hash,memory_id FROM shiguang_requests LIMIT 0")
-    db.execute("SELECT rowid FROM memories_fts LIMIT 0")
+    _check_indexes(db)
     if db.execute("""
         SELECT fact_key FROM memories WHERE fact_key IS NOT NULL
         AND status='current' AND active_fact=1 GROUP BY fact_key HAVING count(*)>1
@@ -204,6 +238,8 @@ def main():
         if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
             parser.error("Exclusive publication unavailable. Retry on a supported filesystem.")
         parser.error("Check paths and permissions. Preserve the original and retry with a new path.")
+    except IndexMismatch:
+        parser.error("Full-text index check failed. Keep the original. Inspect a private copy.")
     except (ValueError, sqlite3.Error):
         parser.error("Check paths, permissions, passphrase length, size and database integrity")
     print(f"{args.command} OK: rows={stats[0]}, superseded={stats[1]}")
