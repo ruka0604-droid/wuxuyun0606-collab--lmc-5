@@ -26,8 +26,10 @@ RULES = (
     ("preference", "个人偏好", r"^我(?:一直|通常|平时|更|最|特别|很|从来|现在)?(?:不再|不太|不)?(?:喜欢|偏爱|习惯|讨厌|爱喝|爱吃|倾向于|偏好).+"),
 )
 _PRIVATE = re.compile(
-    r"(?:别|勿|禁止|不要|不许|无需|不用|不想|不希望|不允许|不必|不需要|不要再|不准|莫)"
-    r".{0,40}(?:记|存|留|提起|再提|写进|写入|入库|归档|档案|放进|收录|传给|分享|告诉别人|外传)|"
+    r"(?:(?<![特分别区告识类个性离差鉴级])别(?!人)|勿|禁止|不要|不许|无需|不用|不想|不希望|不允许|不必|不需要|不要再|不准|莫)"
+    r".*(?:记|存|留|提起|再提|写进|写入|入库|归档|档案|放进|收录|传给|分享|告诉别人|外传)|"
+    r"不记(?:了|吧|啦|哦|$|[。！!，,])|(?:不|别)往.{0,20}放|"
+    r"(?:这|那|前|上一|刚才|刚刚).{0,16}(?:作废|收回|不算|别留|不留|不用了)|收回(?:刚才|那句|这句)|"
     r"不(?:记录|记住|记下|保存|留存|写入|存档|入库|记了|存了)|"
     r"忘掉|忘了这|忘记这|删除|清除|保密|仅限本次|私下说|不外传|撤回|说的.{0,4}不算|"
     r"当我没说|到此为止|不留痕|不想被记|不进记忆|烂在肚子里|"
@@ -38,6 +40,9 @@ _SENSITIVE = re.compile(
     r"password|passwd|secret|credential|api[_-]?key|token|cookie|bearer|"
     r"(?<![0-9])(?:[0-9][().+-]?){9,}|privatekey|https?://|@|sk-|[0-9]{6,}|[a-z0-9_-]{28,}", re.I)
 _UNCERTAIN = re.compile(
+    r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|小说里|角色)"
+    r"(?:刚刚|曾经|曾|刚才|也)?(?:说|提到|写道|告诉我|觉得)|"
+    r"举的例子|打个比方|随口一说|只是一时|仅今天|就今天|只在今天|今天例外|仅限今天|说着玩|说反了|"
     r"[?？]|吗$|呢$|要是|如果|假如|假设|比如|也许|可能|或许|好像|大概|不确定|"
     r"举例|例如|据说|听说|开玩笑|说不定|是不是|想象|假装|扮演|引用|转述|"
     r"刚才说错|当我没说|并非|不代表|并不|才怪|暂时|仅仅今天|只限今天|今天想|"
@@ -89,11 +94,13 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
     if not isinstance(text, str) or not 1 <= len(text) <= 2048:
         return Choice("skip", "输入为空或过长"), ""
     normalized = unicodedata.normalize("NFKC", text)
-    if any(unicodedata.category(c).startswith("C") and c not in "\n\t\r" for c in normalized):
-        return Choice("skip", "含不可见控制字符"), ""
-    compact = re.sub(r"\s+", "", normalized)
+    clean = "".join(c for c in normalized if c in "\n\t\r" or
+                    not unicodedata.category(c).startswith("C"))
+    compact = re.sub(r"\s+", "", clean)
     if _PRIVATE.search(compact):
         return Choice("veto", "本条不留存"), ""
+    if clean != normalized:
+        return Choice("skip", "含不可见控制字符"), ""
     if (_SENSITIVE.search(compact) or redact_text(normalized) != normalized
             or redact_text(compact) != compact):
         return Choice("block", "疑似敏感内容"), ""
