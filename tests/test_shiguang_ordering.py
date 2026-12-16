@@ -254,3 +254,106 @@ def test_unpublished_order_plan_is_quarantined(lab, monkeypatch):
     with pytest.raises(ValueError, match="host policy behind database"):
         turn(reopen(), seq=8)
     assert not db.list_recent()
+
+
+@pytest.mark.parametrize("other", [("operit", "b"), ("chatgpt", "a")])
+@pytest.mark.parametrize("restore", [False, True])
+def test_same_text_distinct_events_order_then_merge(lab, other, restore):
+    q, reopen, db = lab
+    start(q)
+    snapshot = q._path.read_bytes()
+    source, eid = other
+    for _ in range(2):
+        assert turn(q, eid, source=source).action == "pause"
+    assert q.bind_order("art", {A: 9}).action == "conflict"
+    assert q.bind_order("art", {A: 9, other: 8}).action == "bound"
+    if restore:
+        q._path.write_bytes(snapshot)
+    q = reopen()
+    assert turn(q, seq=8).action == "conflict"
+    assert turn(q, seq=9).action == "pause"
+    assert turn(q, "third", 8).action == "conflict"
+    assert turn(q, eid, 8, "我喜欢画画。", source=source).action == "conflict"
+    assert not q.items()
+    first = turn(q, eid, 8, source=source)
+    assert first.action == "review"
+    assert q.decide(first.ticket, approve=True).action == "pause"
+    assert turn(q, eid, 9, source=source).action == "replay"
+    assert turn(q, seq=9, base_id=1).action == "conflict"
+    q._clock = lambda: 1100
+    second = turn(q, seq=9)
+    assert second.action == "duplicate" and second.ticket == first.ticket
+    proposal, = q.items()
+    assert proposal.repeated and not proposal.ready and proposal.expires == 1900
+    assert proposal.source == source
+    assert turn(q, "third", 9).action == "stale"
+    once(q, db, first)
+    assert turn(q, seq=10).action == "replay"
+    assert turn(q, eid, 10, source=source).action == "replay"
+    assert not q.items() and len(db.list_recent()) == 1
+
+
+def test_concurrent_equal_text_registration_and_retry(lab):
+    q, reopen, db = lab
+    assert turn(q, "fix", text="刚才说反了").action == "retract"
+    gate = Barrier(4, timeout=5)
+
+    def register(eid):
+        gate.wait()
+        return turn(reopen(), eid).action
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(register, ["a", "b", "b", "a"])) == ["pause"] * 4
+    assert q.bind_order("art", {A: 8, ("operit", "b"): 10}).action == "bound"
+    first = turn(q, seq=8)
+    assert turn(q, "b", 10).action == "duplicate"
+    once(q, db, first)
+
+
+def test_same_input_does_not_bypass_frozen_batch(lab):
+    q, _, db = lab
+    start(q)
+    assert q.bind_order("art", {A: 8}).action == "bound"
+    assert turn(q, "later").action == "pause"
+    assert turn(q, "later", 8).action == "conflict"
+    first = turn(q, seq=8)
+    assert turn(q, "later", 9).action == "duplicate"
+    once(q, db, first)
+
+
+def test_same_text_different_base_versions_remain_separate(lab):
+    q, _, db = lab
+    start(q)
+    assert turn(q, "b", base_id=3).action == "pause"
+    assert q.bind_order("art", {A: 8, ("operit", "b"): 9}).action == "bound"
+    first = turn(q, seq=8)
+    assert turn(q, "b", 9, base_id=3).action == "review"
+    assert {p.base_id for p in q.items()} == {None, 3}
+    once(q, db, first)
+    assert not q.items()
+
+
+@pytest.mark.parametrize("mute", [False, True])
+def test_same_text_partial_resolution_cannot_restore_abandoned_id(lab, mute):
+    q, reopen, db = lab
+    start(q)
+    assert turn(q, "b").action == "pause"
+    assert q.bind_order("art", {A: 8, ("operit", "b"): 9}).action == "bound"
+    first = turn(q, seq=8)
+    assert first.action == "review"
+    snapshot = q._path.read_bytes()
+    if mute:
+        assert q.withdraw("art").action == "veto"
+    else:
+        assert q.discard_waiting("art").action == "discarded"
+    q._path.write_bytes(snapshot)
+    q = reopen()
+    assert q.decide(first.ticket, approve=True).action == "invalid"
+    assert turn(q, "b", 10, slot="other").action == "replay"
+    if mute:
+        assert turn(q, "b", 10).action == "skip"
+        once(q, db, turn(q, "fresh", 10, "我喜欢蓝色", "color"))
+    else:
+        assert turn(q, "b", 10).action == "replay"
+        assert turn(q, "fresh", 9).action == "stale"
+        once(q, db, turn(q, "fresh", 10))
