@@ -39,16 +39,40 @@ _SENSITIVE = re.compile(
     r"门诊|挂号单|就诊|心理咨询|病史|处方|诊断|病历|确诊|用药|收入|工资|账号|病情|隐私|"
     r"password|passwd|secret|credential|api[_-]?key|token|cookie|bearer|"
     r"(?<![0-9])(?:[0-9][().+-]?){9,}|privatekey|https?://|@|sk-|[0-9]{6,}|[a-z0-9_-]{28,}", re.I)
+# A topic alone is not enough to interpret "取消" (e.g. a cancelled trip).
+# Match both word orders and require a complete target or instruction.
+_RECENT = r"(?:刚才|刚刚|之前|前面|上面|上一次)(?:我)?(?:说|发|提到)?的?"
+_REFERENCE = (
+    rf"(?:(?:{_RECENT})?(?:上|前|这|那|最后)一?(?:条|句)(?:话|消息|记录|记忆|内容|候选|提议)?"
+    rf"(?:的(?:审批|批准|授权|保存|投递))?"
+    rf"|{_RECENT}(?:话|内容|消息|记录|批准|授权|保存|投递))")
+_REMOVE = r"(?:取消|撤销|拿掉|移除|去掉|删掉|撤掉|作罢|不要了|当没说过?)"
+_END = r"(?:掉|一下)?(?:了|吧|啦|啊|呀|哦|好吗|吗|呢)*(?=$|[。.!?,;、…“”「」『』‘’《》\x22'])"
+_TARGETED = re.compile(
+    rf"(?:{_REFERENCE}[,、]?(?:我)?(?:还是|请|先|就)?"
+    rf"(?:从待审(?:核)?(?:队列|列表|箱)?[里中]?)?{_REMOVE}"
+    rf"|(?:取消|撤销|拿掉|移除|去掉|删掉|撤掉)(?:掉|一下|了)?(?:我|我的|待审的)?{_REFERENCE}"
+    rf"|(?:取消|撤销)(?:这次的?)?(?:批准|授权|保存|记录|投递))" + _END)
+_ONE_ITEM = re.compile(rf"{_REFERENCE}|第[一二三四五六七八九十0-9]+[条句]")
+# Indirect changes of mind are not permission to erase an item or mute a topic.
+_HESITATION = re.compile(
+    rf"(?:^|[。.!?,;、…“”「」『』‘’《》\x22']|但是|不过|其实|还是|要不|那就|{_REFERENCE}(?:先|就)?)"
+    rf"(?:算了(?:吧)?(?:,?(?:先)?不用管了)?|不用管了|先别管了|先等等|先放一放"
+    rf"|(?:请|帮我|请帮我)?取消(?:我?{_RECENT})?|{_RECENT}(?:取消|不要了)"
+    rf"|第[一二三四五六七八九十0-9]+[条句]{_REMOVE})"
+    r"(?:吧|啊|啦|呀|哦)?(?=[,]?$|[。.!?;…“”「」『』‘’《》\x22'])")
 _CORRECTION = re.compile(
     r"更正|纠正|说错了|弄错了|弄反了|说反了|搞反了|记反了|不是这样|并非如此|"
-    r"(?:收回|撤销|取消)(?:那|这|前|上|我|原|刚|之前|了|批准|授权|保存|记录|$)|我(?:还是|要|想|决定)?收回|"
+    r"(?:收回|撤销)(?:那|这|前|上|我|原|刚|之前|了|批准|授权|保存|记录|$)|我(?:还是|要|想|决定)?收回|"
     r"开玩笑的|随口一说|不对劲|刚才.{0,8}不对|上一句.{0,8}不对|不是真的")
 _REPORTED = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|角色).{0,6}(?:说|提到|写道|告诉我|觉得)|"
     r"[“”「」『』‘’《》\x22]|转述|引用|举例|打个比方")
 _NEGATED = re.compile(
-    r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需).{0,12}"
-    r"(?:删除|忘掉|撤回|撤销|收回|取消|清除|别记|别存|不要记|更正|说错|弄反|说反)")
+    r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需|不打算|不必|不再|不(?=取消|撤销))"
+    r"[^。.!?,;]{0,18}(?:(?<=[句条说]),)?"
+    r"(?:删除|忘掉|撤回|撤销|收回|清除|别记|别存|不要记|更正|说错|弄反|说反|"
+    + _REMOVE + r")")
 _UNCERTAIN = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|小说里|角色)"
     r"(?:刚刚|曾经|曾|刚才|也)?(?:说|提到|写道|告诉我|觉得)|"
@@ -99,6 +123,24 @@ def _outside_quotes(text):
     return None if stack else "".join(outside)
 
 
+def _control(text):
+    if _PRIVATE.search(text):
+        return "veto"
+    if _TARGETED.search(text) or _CORRECTION.search(text):
+        return "retract"
+    if _HESITATION.search(text):
+        return "pause"
+    return None
+
+
+def _needs_target(action, text, count):
+    """A relative reference cannot choose between competing proposals."""
+    if count < 2:
+        return False
+    return action == "retract" or (
+        action == "veto" and _ONE_ITEM.search(re.sub(r"\s+", "", text)) is not None)
+
+
 @dataclass(frozen=True)
 class Choice:
     action: str
@@ -134,7 +176,7 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
     compact = re.sub(r"\s+", "", clean)
     # Recognise mentions before interpreting an instruction. A quotation alone
     # cannot mute a topic. Ambiguous directions only suspend pending approvals.
-    control = _PRIVATE.search(compact) or _CORRECTION.search(compact)
+    control = _control(compact)
     if control:
         outside = _outside_quotes(compact)
         if outside is None:
@@ -142,18 +184,25 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
         if outside != compact or _REPORTED.search(compact) or _NEGATED.search(compact):
             if re.search(r"我说[过的]?[：:]?。.{0,6}(?:是认真的|算数|仍然有效)", outside):
                 return Choice("pause", "需要核对本人引用的指令"), ""
-            clauses = re.split(r"[。!?,;，；]|但是|不过|[但而](?=我)", outside)
+            # Preserve "那条，取消吧" and reported speech, but always split a
+            # contrast so a denial cannot swallow the user's next instruction.
+            clauses = re.split(
+                r"[。!?;]|(?<!说),(?!不用管了|取消|撤销|不要了)|但是|不过|但|而(?=我)", outside)
             for clause in clauses:
-                if not (_PRIVATE.search(clause) or _CORRECTION.search(clause)):
+                if not _control(clause):
                     continue
                 if not (_REPORTED.search(clause) or _NEGATED.search(clause)):
                     return Choice("pause", "引语外另有更正或撤回，需核对"), ""
             return Choice("skip", "转述或否定操作，未改变既有提议"), ""
     if control and re.search(r"[?？]|吗|是否|如果|假设|假如", compact):
         return Choice("pause", "指向不明，需要重新核对"), ""
-    if _PRIVATE.search(compact):
+    if control and re.search(r"(?:你|他|她|别人)(?:说|发|写)?的(?:那|这|上)一?[句条]", compact):
+        return Choice("pause", "需要核对所指对象"), ""
+    if control == "pause":
+        return Choice("pause", "可能改变了主意，需要核对"), ""
+    if control == "veto":
         return Choice("veto", "本条不留存"), ""
-    if _CORRECTION.search(compact):
+    if control == "retract":
         return Choice("retract", "先前提议已失效，等待重新表述"), ""
     if clean != normalized:
         return Choice("skip", "含不可见控制字符"), ""
@@ -186,7 +235,7 @@ class SelectionLab:
         self._db.conn.execute("PRAGMA temp_store=MEMORY")
         self._clock = clock
         self._pending: dict[str, Proposal] = {}
-        self._seen: set[tuple[str, str]] = set()
+        self._seen: dict[tuple[str, str], str] = {}
         self._allowed: set[str] = set()
         self._muted: set[str] = set()
 
@@ -233,6 +282,7 @@ class SelectionLab:
 
     def cancel(self, ticket: str):
         """Trusted host action targeting only the displayed proposal."""
+        self.pending()
         if self._pending.pop(ticket, None) is None:
             return Choice("invalid", "候选已失效")
         return Choice("rejected", "已撤回指定候选")
@@ -248,37 +298,37 @@ class SelectionLab:
             return Choice("skip", "非用户发言")
         event = (source, turn_id)
         decision, excerpt = select(text, role=role)
-        # A privacy veto wins even if the source reuses an event ID.
-        if decision.action == "veto":
-            self._discard(slot)
-            self._allowed.discard(slot)
-        elif event in self._seen and decision.action not in {"retract", "pause"}:
+        # A change of mind can supersede an offer with a reused ID. Replaying
+        # that same control must not remove a later, unrelated proposal.
+        action = decision.action
+        if event in self._seen and (action not in {"veto", "retract", "pause"}
+                                    or self._seen[event] == action):
             return Choice("replay", "事件编号已处理")
-        if decision.action in {"retract", "pause"}:
+        if action in {"veto", "retract", "pause"}:
             old = [p for p in self._pending.values() if p.slot == slot]
             self._discard(slot)
             self._allowed.discard(slot)
-            self._seen.add(event)
-            if not old:
+            self._seen[event] = action
+            if not old and action != "veto":
                 return Choice("skip", "停止该主题自动新增")
-            if decision.action == "pause" or len(old) > 1:
+            if action == "pause" or _needs_target(action, text, len(old)):
                 for p in old:
                     revised = replace(p, ticket=uuid4().hex)
                     self._pending[revised.ticket] = revised
                 return Choice("pause", "请核对要更正的候选")
             return decision
         if not excerpt or slot in self._muted:
-            self._seen.add(event)
+            self._seen[event] = action
             return decision if not excerpt else Choice("skip", "该主题已停用")
         head = self.current(slot)
         base = head.id if head else None
         pending = [p for p in self._pending.values() if p.slot == slot]
         if head and head.content == excerpt:
-            self._seen.add(event)
+            self._seen[event] = action
             return Choice("duplicate", "与当前版本相同", decision.category, version=base)
         for other in pending:
             if other.content == excerpt and other.base_id == base:
-                self._seen.add(event)
+                self._seen[event] = action
                 return Choice("duplicate", "已有相同候选", other.category, other.ticket)
         p = Proposal(uuid4().hex, slot, source, decision.category, decision.reason,
                      excerpt, base, self._clock() + 900)
@@ -290,7 +340,7 @@ class SelectionLab:
             self._pending[p.ticket] = p
             reason = "已有版本或候选，需核对" if head or pending else p.title + "，待确认"
             result = Choice("review", reason, p.category, p.ticket)
-        self._seen.add(event)
+        self._seen[event] = action
         return result
 
     def _save(self, proposal, reason):
