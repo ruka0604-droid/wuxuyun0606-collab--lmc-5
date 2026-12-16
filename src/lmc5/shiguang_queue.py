@@ -23,9 +23,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .shiguang import FactConflict, ShiguangStore
 from .shiguang_selection import Choice, select
 from .shiguang_guard import Checkpoint
+from .shiguang_policy import Policy
 
 _FILE = "review-lab.sqlite"
-_MAGIC = b"shiguang/review-lab/v2\0"
+_MAGIC = b"shiguang/review-lab/v3\0"
 _MAX_BYTES = 2**21
 _MAX_EVENTS = 8192
 _MAX_SLOTS = 256
@@ -105,6 +106,7 @@ class ReviewQueue:
         self._aad = _MAGIC + binding
         self._clock = clock
         self._guard = Checkpoint(self._path.parent, key + binding)
+        self._policy = Policy(self._guard.path, self._box, self._aad)
 
     @classmethod
     def create(cls, directory, **options):
@@ -117,9 +119,10 @@ class ReviewQueue:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE sealed(id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL)")
             state = dict(now=now, items={}, seen={}, muted=[], owner=queue._guard.owner,
-                         blocked={}, sequence={}, barrier=[])
+                         blocked={}, sequence={}, barrier=[], waiting={}, epoch=0)
             blob = queue._seal(state)
             db.execute("INSERT INTO sealed VALUES(1,?)", (blob,))
+        queue._policy.save(state, blob, create=True)
         queue._guard.create(blob)
         return queue
 
@@ -160,10 +163,11 @@ class ReviewQueue:
                     raise ValueError("invalid queue")
                 blob = row[0]
                 state = json.loads(self._box.decrypt(blob[:12], blob[12:], self._aad))
+                restored = self._policy.recover(state, blob)
                 mode, interrupted = self._guard.begin(guard, blob, state["owner"], attempted)
                 now = _time(self._clock)
                 state["owner"] = self._guard.owner
-                if now < state["now"] or mode == "rollback":
+                if restored or now < state["now"] or mode == "rollback":
                     # Stale or withdrawn data must not be proposed again automatically.
                     state["items"].clear()
                 state["now"] = now
@@ -181,9 +185,11 @@ class ReviewQueue:
                     pending[p["ticket"]] = p
                 state["items"] = pending
                 yield state
+                state["epoch"] += 1
                 fresh = self._seal(state)
                 if db.execute("UPDATE sealed SET body=? WHERE id=1", (fresh,)).rowcount != 1:
                     raise ValueError("invalid queue")
+            self._policy.save(state, fresh)
             self._guard.publish(guard, fresh)
 
     @staticmethod
@@ -233,6 +239,9 @@ class ReviewQueue:
         if not excerpt and choice.action not in {"veto", "retract", "pause"}:
             return choice
         event = source + ":" + turn_id
+        # Include the full input, not just its selected clause. No raw turn is retained.
+        identity = sha256(json.dumps([source, role, slot, base_id, text],
+                                     separators=(",", ":")).encode()).hexdigest()
         with self._edit() as state:
             if slot in state["muted"]:
                 return Choice("skip", "主题已暂停")
@@ -243,19 +252,36 @@ class ReviewQueue:
                 if (choice.action not in {"pause", "retract"} or
                         state["seen"][event] == choice.action):
                     return Choice("replay", "已消费的事件编号")
+            waiting = state["waiting"]
+            if event in waiting and waiting[event] != identity:
+                return Choice("conflict", "补充顺序时事件内容或主题不一致")
+            if event not in waiting and identity in waiting.values():
+                return Choice("conflict", "请使用原事件编号补充顺序")
             last = state["sequence"].get(slot)
             if last is not None and sequence is not None and sequence <= last:
                 return Choice("stale", "主题序号已过期")
             old = self._matching(state, slot)
-            if (choice.action == "pause" or (last is not None and sequence is None)
+            needs_order = (sequence is None and
+                           (last is not None or (excerpt and slot in state["barrier"])))
+            if (choice.action == "pause" or needs_order
                     or (choice.action == "retract" and len(old) > 1)):
+                if needs_order and excerpt:
+                    if event in waiting:
+                        return Choice("pause", "等待可信顺序")
+                    if len(state["seen"]) + len(waiting) >= _MAX_EVENTS:
+                        raise OverflowError("event limit reached")
+                    waiting[event] = identity
                 for p in old:
                     if not p["uncertain"]:
                         self._rotate(state, p)
-                return Choice("pause" if old else "skip", "有疑问或顺序不明，暂停并重新核对")
-            if len(state["seen"]) >= _MAX_EVENTS and excerpt:
+                return Choice("pause" if old or needs_order else "skip",
+                              "有疑问或顺序不明，暂停并重新核对")
+            if event not in waiting and len(state["seen"]) + len(waiting) >= _MAX_EVENTS and excerpt:
                 raise OverflowError("event limit reached")
-            if len(state["seen"]) < _MAX_EVENTS:
+            if excerpt and any(p["uncertain"] for p in old):
+                return Choice("pause", "需先核对接收端回执")
+            waiting.pop(event, None)
+            if len(state["seen"]) + len(waiting) < _MAX_EVENTS:
                 state["seen"][event] = choice.action
             if sequence is not None:
                 state["sequence"][slot] = sequence
@@ -263,13 +289,9 @@ class ReviewQueue:
                 if not self._cancel(state, slot, choice.action) and sequence is None and slot not in state["barrier"]:
                     state["barrier"].append(slot)
                 return choice
-            if slot in state["barrier"] and sequence is None:
-                return Choice("pause", "缺少更正前后的可信顺序")
             if self._fingerprint(slot, excerpt) in state["blocked"] and sequence is None:
                 return Choice("skip", "先前已撤回的内容")
             for p in old:
-                if p["uncertain"]:
-                    return Choice("pause", "需先核对接收端回执")
                 if p["content"] == excerpt and p["base_id"] == base_id:
                     p["repeated"] = True
                     return Choice("duplicate", "重复提及，保留原到期时间", choice.category, p["ticket"])
