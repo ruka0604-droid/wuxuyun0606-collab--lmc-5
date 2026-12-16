@@ -26,9 +26,10 @@ from .shiguang_guard import Checkpoint
 from .shiguang_policy import Policy
 
 _FILE = "review-lab.sqlite"
-_MAGIC = b"shiguang/review-lab/v3\0"
+_MAGIC = b"shiguang/review-lab/v4\0"
 _MAX_BYTES = 2**21
 _MAX_EVENTS = 8192
+_MAX_RETIRED = 8192
 _MAX_SLOTS = 256
 _TTL = 900
 _DAY = 24 * 60 * 60
@@ -93,6 +94,28 @@ def _time(clock):
     return int(now)
 
 
+def _event(source, turn_id):
+    if (source not in ("operit", "chatgpt") or not isinstance(turn_id, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", turn_id)):
+        raise ValueError("invalid event identity")
+    return source + ":" + turn_id
+
+
+def _pending(state, slot):
+    return {event: entry for event, entry in state["waiting"].items()
+            if entry["slot"] == slot}
+
+
+def _retire(state, slot):
+    # Each waiter reserved one retirement record at registration. Removing
+    # work never requires free event capacity or deleting replay history.
+    for event, entry in _pending(state, slot).items():
+        del state["waiting"][event]
+        state["retired"].append(sha256(event.encode()).hexdigest())
+        if entry["order"] is not None:
+            state["sequence"][slot] = max(entry["order"], state["sequence"].get(slot, 0))
+
+
 class ReviewQueue:
     """SQLite serializes writers. Only a bounded authenticated blob reaches SQL."""
 
@@ -119,7 +142,7 @@ class ReviewQueue:
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE sealed(id INTEGER PRIMARY KEY CHECK(id=1), body BLOB NOT NULL)")
             state = dict(now=now, items={}, seen={}, muted=[], owner=queue._guard.owner,
-                         blocked={}, sequence={}, barrier=[], waiting={}, epoch=0)
+                         blocked={}, sequence={}, barrier=[], waiting={}, retired=[], epoch=0)
             blob = queue._seal(state)
             db.execute("INSERT INTO sealed VALUES(1,?)", (blob,))
         queue._policy.save(state, blob, create=True)
@@ -218,9 +241,42 @@ class ReviewQueue:
         _topic(slot)
         with self._edit() as state:
             self._cancel(state, slot)
+            _retire(state, slot)
             if slot not in state["muted"]:
                 state["muted"].append(slot)
             return Choice("veto", "已暂停该主题并清除未发送候选")
+
+    def discard_waiting(self, slot):
+        """Trusted host abandons the entire unresolved set without approving it."""
+        _topic(slot)
+        with self._edit() as state:
+            _retire(state, slot)
+            return Choice("discarded", "已放弃该主题的待补事件，保留重放保护")
+
+    def bind_order(self, slot, assignments):
+        """Trusted host binds every waiting (source, turn_id) to a distinct sequence.
+
+        Registration already fixed each identity. No approval or delivery here.
+        Reject partial or contradictory plans without changing any reservation.
+        """
+        _topic(slot)
+        plan = {}
+        for (source, turn_id), number in assignments.items():
+            if type(number) is not int or not 0 < number < 2**63:
+                raise ValueError("invalid sequence")
+            plan[_event(source, turn_id)] = number
+        with self._edit() as state:
+            pending = _pending(state, slot)
+            if (not pending or plan.keys() != pending.keys()
+                    or len(set(plan.values())) != len(plan)
+                    or any(row["order"] not in (None, plan[key])
+                           for key, row in pending.items())):
+                return Choice("conflict", "须完整且唯一地绑定全部待补事件，不可改号")
+            if min(plan.values()) <= state["sequence"].get(slot, 0):
+                return Choice("stale", "主题序号已过期")
+            for key, row in pending.items():
+                row["order"] = plan[key]
+            return Choice("bound", "已绑定顺序，仍须按序核对原事件")
 
     def items(self):
         with self._edit() as state:
@@ -230,21 +286,21 @@ class ReviewQueue:
     def observe(self, *, source, role, turn_id, slot, text, base_id=None, sequence=None):
         """Optional sequence must come from one trusted ordering domain for this topic."""
         _topic(slot)
-        if (source not in ("operit", "chatgpt") or not isinstance(turn_id, str)
-                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", turn_id)
-                or any(n is not None and (type(n) is not int or not 0 < n < 2**63)
-                       for n in (base_id, sequence))):
+        event = _event(source, turn_id)
+        if any(n is not None and (type(n) is not int or not 0 < n < 2**63)
+               for n in (base_id, sequence)):
             raise ValueError("invalid event metadata")
         choice, excerpt, cue = assess(text, role=role)
         if not excerpt and choice.action not in {"veto", "retract", "pause"}:
             return choice
-        event = source + ":" + turn_id
         # Include the full input, not just its selected clause. No raw turn is retained.
         identity = sha256(json.dumps([source, role, slot, base_id, text],
                                      separators=(",", ":")).encode()).hexdigest()
         with self._edit() as state:
             if slot in state["muted"]:
                 return Choice("skip", "主题已暂停")
+            if sha256(event.encode()).hexdigest() in state["retired"]:
+                return Choice("replay", "已放弃的事件编号")
             if (excerpt and sequence is None and
                     state["blocked"].get(self._fingerprint(slot, excerpt)) == "veto"):
                 return Choice("skip", "先前已拒绝留存")
@@ -253,27 +309,49 @@ class ReviewQueue:
                         state["seen"][event] == choice.action):
                     return Choice("replay", "已消费的事件编号")
             waiting = state["waiting"]
-            if event in waiting and waiting[event] != identity:
+            if event in waiting and waiting[event]["identity"] != identity:
                 return Choice("conflict", "补充顺序时事件内容或主题不一致")
-            if event not in waiting and identity in waiting.values():
+            pending = _pending(state, slot)
+            if event not in waiting and any(r["identity"] == identity for r in pending.values()):
                 return Choice("conflict", "请使用原事件编号补充顺序")
             last = state["sequence"].get(slot)
             if last is not None and sequence is not None and sequence <= last:
                 return Choice("stale", "主题序号已过期")
             old = self._matching(state, slot)
+            # Only the original event can advance a topic with unresolved work.
+            # The single-waiter shortcut binds and consumes under this same lock.
+            if pending and sequence is not None and excerpt:
+                if event not in pending:
+                    return Choice("conflict", "该主题仍有待补事件，请稍后重试新消息")
+                assigned = pending[event]["order"]
+                if assigned is None and len(pending) > 1:
+                    return Choice("pause", "多条消息待补，须先由宿主绑定完整顺序")
+                if assigned is not None:
+                    if assigned != sequence:
+                        return Choice("conflict", "事件与已分配的序号不符")
+                    if sequence != min(r["order"] for r in pending.values()):
+                        return Choice("pause", "请先核对较早的事件")
+            # A control received mid-batch cannot take a reserved number.
+            unresolved_control = pending and not excerpt
             needs_order = (sequence is None and
                            (last is not None or (excerpt and slot in state["barrier"])))
-            if (choice.action == "pause" or needs_order
+            if (unresolved_control or choice.action == "pause" or needs_order
                     or (choice.action == "retract" and len(old) > 1)):
                 if needs_order and excerpt:
                     if event in waiting:
                         return Choice("pause", "等待可信顺序")
+                    if any(r["order"] is not None for r in pending.values()):
+                        return Choice("pause", "请处理已绑定的顺序后重新提交新消息")
                     if len(state["seen"]) + len(waiting) >= _MAX_EVENTS:
                         raise OverflowError("event limit reached")
-                    waiting[event] = identity
+                    if len(state["retired"]) + len(waiting) >= _MAX_RETIRED:
+                        raise OverflowError("waiting history limit reached")
+                    waiting[event] = dict(slot=slot, identity=identity, order=None)
                 for p in old:
                     if not p["uncertain"]:
                         self._rotate(state, p)
+                if unresolved_control:
+                    return Choice("pause", "有待补事件，请核对后明确放弃或停收")
                 return Choice("pause" if old or needs_order else "skip",
                               "有疑问或顺序不明，暂停并重新核对")
             if event not in waiting and len(state["seen"]) + len(waiting) >= _MAX_EVENTS and excerpt:
@@ -321,6 +399,8 @@ class ReviewQueue:
                 return Choice("rejected", "已移除候选")
             if p["uncertain"]:
                 return Choice("invalid", "回执待核对，不可再次授权")
+            if _pending(state, p["slot"]):
+                return Choice("pause", "请先处理该主题的待补事件")
             for other in self._matching(state, p["slot"]):
                 if other is not p:
                     del state["items"][other["ticket"]]
