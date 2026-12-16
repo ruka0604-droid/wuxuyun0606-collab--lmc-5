@@ -10,7 +10,7 @@ import stat
 import tempfile
 
 # No excerpt, authorisation, ticket or decryption key lives in this file.
-_FIELDS = ("muted", "blocked", "sequence", "barrier", "seen", "waiting")
+_FIELDS = ("muted", "blocked", "sequence", "barrier", "seen", "waiting", "retired")
 _LIMIT = 2 ** 21
 
 
