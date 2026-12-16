@@ -6,7 +6,7 @@ change policy, approve proposals or forget a topic. Message text is always data.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from time import monotonic
 import unicodedata
@@ -23,7 +23,7 @@ RULES = (
     ("growth", "共同成长", r"(?:我|我们).{0,12}(?:终于|独立|学会|掌握|克服|第一次独自)"),
     ("moment", "重要时刻", r"(?:我|我们).{0,12}(?:第一次|首次)|这一天对我很重要"),
     ("feeling", "情感片段", r"我.{0,12}(?:一直梦想|心愿|最美的回忆|感动|安心|珍惜|幸福|很想念|很怀念|难忘|很开心|舍不得|眼睛就亮)"),
-    ("preference", "个人偏好", r"^我(?:一直|通常|平时|更|最|特别|很|从来|现在)?(?:不再|不太|不)?(?:喜欢|偏爱|习惯|讨厌|爱喝|爱吃|倾向于|偏好).+"),
+    ("preference", "个人偏好", r"^我(?:一直|通常|平时|更|最|特别|很|从来|现在)?(?:不再|不太|不)?(?:喜欢|偏爱|习惯|讨厌|爱喝|爱吃|爱(?=散步|画画|阅读|看书|听音乐)|倾向于|偏好).+"),
 )
 _PRIVATE = re.compile(
     r"(?:(?<![特分别区告识类个性离差鉴级])别(?!人)|勿|禁止|不要|不许|无需|不用|不想|不希望|不允许|不必|不需要|不要再|不准|莫)"
@@ -36,9 +36,18 @@ _PRIVATE = re.compile(
     r"(?:don['’]?t|donot)(?:save|remember|record|store)|forgetthis|offtherecord", re.I)
 _SENSITIVE = re.compile(
     r"口令|密码|验证码|密钥|私钥|令牌|身份证|护照|银行卡|住址|地址|电话|手机|门牌|邮编|"
-    r"诊断|病历|确诊|用药|收入|工资|账号|病情|隐私|"
+    r"门诊|挂号单|就诊|心理咨询|病史|处方|诊断|病历|确诊|用药|收入|工资|账号|病情|隐私|"
     r"password|passwd|secret|credential|api[_-]?key|token|cookie|bearer|"
     r"(?<![0-9])(?:[0-9][().+-]?){9,}|privatekey|https?://|@|sk-|[0-9]{6,}|[a-z0-9_-]{28,}", re.I)
+_CORRECTION = re.compile(
+    r"更正|纠正|说错了|弄错了|弄反了|说反了|搞反了|记反了|不是这样|并非如此|"
+    r"开玩笑的|随口一说|不对劲|刚才.{0,8}不对|上一句.{0,8}不对|不是真的")
+_REPORTED = re.compile(
+    r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|角色).{0,6}(?:说|提到|写道|告诉我|觉得)|"
+    r"[“”「」『』‘’《》\x22]|转述|引用|举例|打个比方")
+_NEGATED = re.compile(
+    r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需).{0,12}"
+    r"(?:删除|忘掉|撤回|取消|清除|别记|别存|不要记|更正|说错|弄反|说反)")
 _UNCERTAIN = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|小说里|角色)"
     r"(?:刚刚|曾经|曾|刚才|也)?(?:说|提到|写道|告诉我|觉得)|"
@@ -91,14 +100,28 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
     """Return a classification and at most one short verbatim excerpt. No effects."""
     if role != "user":
         return Choice("skip", "非用户发言"), ""
-    if not isinstance(text, str) or not 1 <= len(text) <= 2048:
-        return Choice("skip", "输入为空或过长"), ""
+    if not isinstance(text, str) or not text:
+        return Choice("skip", "无有效输入"), ""
+    if len(text) > 2048:
+        return Choice("pause", "长消息无法可靠判断，需核对"), ""
     normalized = unicodedata.normalize("NFKC", text)
     clean = "".join(c for c in normalized if c in "\n\t\r" or
                     not unicodedata.category(c).startswith("C"))
     compact = re.sub(r"\s+", "", clean)
+    # Recognise mentions before interpreting an instruction. A quotation alone
+    # cannot mute a topic. Ambiguous directions only suspend pending approvals.
+    control = _PRIVATE.search(compact) or _CORRECTION.search(compact)
+    if control and (_REPORTED.search(compact) or _NEGATED.search(compact)):
+        # Do not let a quote hide a separate instruction outside the quote.
+        if re.search(r"(?:[。!？,，;；”」’]|但是|不过).{0,16}(?:我也|请你|刚才|其实|别记这|更正)", compact):
+            return Choice("pause", "转述与本人意图混合，需核对"), ""
+        return Choice("skip", "转述或否定操作，未改变既有提议"), ""
+    if control and re.search(r"[?？]|吗|是否|如果|假设|假如", compact):
+        return Choice("pause", "指向不明，需要重新核对"), ""
     if _PRIVATE.search(compact):
         return Choice("veto", "本条不留存"), ""
+    if _CORRECTION.search(compact):
+        return Choice("retract", "先前提议已失效，等待重新表述"), ""
     if clean != normalized:
         return Choice("skip", "含不可见控制字符"), ""
     if (_SENSITIVE.search(compact) or redact_text(normalized) != normalized
@@ -175,6 +198,12 @@ class SelectionLab:
             "SELECT id FROM memories WHERE fact_key=? ORDER BY id", (self._key(slot),))
         return tuple(self._db.get_memory(row[0]) for row in rows)
 
+    def cancel(self, ticket: str):
+        """Trusted host action targeting only the displayed proposal."""
+        if self._pending.pop(ticket, None) is None:
+            return Choice("invalid", "候选已失效")
+        return Choice("rejected", "已撤回指定候选")
+
     def observe(self, *, source: str, turn_id: str, slot: str, text: str, role: str):
         """Consume a once-only host event. No raw conversation log is retained."""
         self._key(slot)
@@ -190,8 +219,21 @@ class SelectionLab:
         if decision.action == "veto":
             self._discard(slot)
             self._allowed.discard(slot)
-        elif event in self._seen:
+        elif event in self._seen and decision.action not in {"retract", "pause"}:
             return Choice("replay", "事件编号已处理")
+        if decision.action in {"retract", "pause"}:
+            old = [p for p in self._pending.values() if p.slot == slot]
+            self._discard(slot)
+            self._allowed.discard(slot)
+            self._seen.add(event)
+            if not old:
+                return Choice("skip", "停止该主题自动新增")
+            if decision.action == "pause" or len(old) > 1:
+                for p in old:
+                    revised = replace(p, ticket=uuid4().hex)
+                    self._pending[revised.ticket] = revised
+                return Choice("pause", "请核对要更正的候选")
+            return decision
         if not excerpt or slot in self._muted:
             self._seen.add(event)
             return decision if not excerpt else Choice("skip", "该主题已停用")
