@@ -293,7 +293,8 @@ class ReviewQueue:
         choice, excerpt, cue = assess(text, role=role)
         if not excerpt and choice.action not in {"veto", "retract", "pause"}:
             return choice
-        # Include the full input, not just its selected clause. No raw turn is retained.
+        # This digest checks the input for one (source, turn_id). Two distinct
+        # events may have identical input, even within a single ordering batch.
         identity = sha256(json.dumps([source, role, slot, base_id, text],
                                      separators=(",", ":")).encode()).hexdigest()
         with self._edit() as state:
@@ -312,8 +313,6 @@ class ReviewQueue:
             if event in waiting and waiting[event]["identity"] != identity:
                 return Choice("conflict", "补充顺序时事件内容或主题不一致")
             pending = _pending(state, slot)
-            if event not in waiting and any(r["identity"] == identity for r in pending.values()):
-                return Choice("conflict", "请使用原事件编号补充顺序")
             last = state["sequence"].get(slot)
             if last is not None and sequence is not None and sequence <= last:
                 return Choice("stale", "主题序号已过期")
@@ -338,6 +337,7 @@ class ReviewQueue:
             if (unresolved_control or choice.action == "pause" or needs_order
                     or (choice.action == "retract" and len(old) > 1)):
                 if needs_order and excerpt:
+                    # Registration is idempotent by event key, never by content.
                     if event in waiting:
                         return Choice("pause", "等待可信顺序")
                     if any(r["order"] is not None for r in pending.values()):
@@ -369,6 +369,7 @@ class ReviewQueue:
                 return choice
             if self._fingerprint(slot, excerpt) in state["blocked"] and sequence is None:
                 return Choice("skip", "先前已撤回的内容")
+            # Merge only live proposals, after recording this event and its order.
             for p in old:
                 if p["content"] == excerpt and p["base_id"] == base_id:
                     p["repeated"] = True
