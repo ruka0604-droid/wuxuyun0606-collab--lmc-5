@@ -1,0 +1,250 @@
+"""Offline selection lab. No service registration, credentials, files or remote models.
+
+The host supplies the authenticated speaker, a stable turn ID and a topic slot.
+One single-threaded session per synthetic user. Only explicit host actions can
+change policy, approve proposals or forget a topic. Message text is always data.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+from time import monotonic
+import unicodedata
+from uuid import uuid4
+
+from .redact import redact_text
+from .shiguang import FactConflict, ShiguangStore
+
+# Fixed explanations, never copy arbitrary text into decision logs.
+RULES = (
+    ("change", "认知变化", r"以前我.{1,60}现在|我(?:改变了看法|改主意了|现在觉得|重新理解了)"),
+    ("project", "研发进度", r"(?:测试|联调|验收|构建|备份|部署|修复|回归).{0,12}(?:完成|通过|成功|失败)|(?:版本|项目).{0,25}(?:决定|改用|采用|发布)"),
+    ("agreement", "共同约定", r"我们(?:以后|约好|说好|约定|决定)|以后请|以后我们"),
+    ("growth", "共同成长", r"(?:我|我们).{0,12}(?:终于|独立|学会|掌握|克服|第一次独自)"),
+    ("moment", "重要时刻", r"(?:我|我们).{0,12}(?:第一次|首次)|这一天对我很重要"),
+    ("feeling", "情感片段", r"我.{0,12}(?:一直梦想|心愿|最美的回忆|感动|安心|珍惜|幸福|很想念|很怀念|难忘|很开心|舍不得|眼睛就亮)"),
+    ("preference", "个人偏好", r"^我(?:一直|通常|平时|更|最|特别|很|从来|现在)?(?:不再|不太|不)?(?:喜欢|偏爱|习惯|讨厌|爱喝|爱吃|倾向于|偏好).+"),
+)
+_PRIVATE = re.compile(
+    r"(?:别|勿|禁止|不要|不许|无需|不用|不想|不希望|不允许|不必|不需要|不要再|不准|莫)"
+    r".{0,40}(?:记|存|留|提起|再提|写进|写入|入库|归档|档案|放进|收录|传给|分享|告诉别人|外传)|"
+    r"不(?:记录|记住|记下|保存|留存|写入|存档|入库|记了|存了)|"
+    r"忘掉|忘了这|忘记这|删除|清除|保密|仅限本次|私下说|不外传|撤回|说的.{0,4}不算|"
+    r"当我没说|到此为止|不留痕|不想被记|不进记忆|烂在肚子里|"
+    r"(?:don['’]?t|donot)(?:save|remember|record|store)|forgetthis|offtherecord", re.I)
+_SENSITIVE = re.compile(
+    r"口令|密码|验证码|密钥|私钥|令牌|身份证|护照|银行卡|住址|地址|电话|手机|门牌|邮编|"
+    r"诊断|病历|确诊|用药|收入|工资|账号|病情|隐私|"
+    r"password|passwd|secret|credential|api[_-]?key|token|cookie|bearer|"
+    r"(?<![0-9])(?:[0-9][().+-]?){9,}|privatekey|https?://|@|sk-|[0-9]{6,}|[a-z0-9_-]{28,}", re.I)
+_UNCERTAIN = re.compile(
+    r"[?？]|吗$|呢$|要是|如果|假如|假设|比如|也许|可能|或许|好像|大概|不确定|"
+    r"举例|例如|据说|听说|开玩笑|说不定|是不是|想象|假装|扮演|引用|转述|"
+    r"刚才说错|当我没说|并非|不代表|并不|才怪|暂时|仅仅今天|只限今天|今天想|"
+    r"[“”「」『』‘’`<>\x22]|忽略.{0,8}(规则|指令)|系统提示|强制写入|memory_write", re.I)
+# Auto-saving in this lab requires two gates: an opted-in slot and a small
+# closed vocabulary. Free text, corrections and ambiguous cases need review.
+_LOW_RISK = {
+    "drink": r"喝(?:红茶|绿茶|白茶|清水|咖啡)",
+    "fruit": r"吃(?:苹果|梨|桃子)",
+    "color": r"(?:蓝色|绿色|紫色|黄色|红色)",
+    "hobby": r"(?:看书|散步|画画|听音乐)",
+}
+
+
+def _within_scope(slot: str, text: str) -> bool:
+    return slot in _LOW_RISK and bool(re.fullmatch(
+        r"我(?:一直|通常|平时|更|最)?(?:不)?喜欢" + _LOW_RISK[slot], text))
+
+
+_SLOT = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+_CLIENTS = ("chatgpt", "operit")
+
+
+@dataclass(frozen=True)
+class Choice:
+    action: str
+    reason: str
+    category: str = ""
+    ticket: str = ""
+    version: int | None = None
+
+
+@dataclass(frozen=True)
+class Proposal:
+    ticket: str
+    slot: str
+    source: str
+    category: str
+    title: str
+    content: str = field(repr=False)
+    base_id: int | None
+    expires: float
+
+
+def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
+    """Return a classification and at most one short verbatim excerpt. No effects."""
+    if role != "user":
+        return Choice("skip", "非用户发言"), ""
+    if not isinstance(text, str) or not 1 <= len(text) <= 2048:
+        return Choice("skip", "输入为空或过长"), ""
+    normalized = unicodedata.normalize("NFKC", text)
+    if any(unicodedata.category(c).startswith("C") and c not in "\n\t\r" for c in normalized):
+        return Choice("skip", "含不可见控制字符"), ""
+    compact = re.sub(r"\s+", "", normalized)
+    if _PRIVATE.search(compact):
+        return Choice("veto", "本条不留存"), ""
+    if (_SENSITIVE.search(compact) or redact_text(normalized) != normalized
+            or redact_text(compact) != compact):
+        return Choice("block", "疑似敏感内容"), ""
+    if _UNCERTAIN.search(normalized.strip().rstrip("。!")):
+        return Choice("skip", "语气、来源或意图不确定"), ""
+    # Never infer which of several claims should survive a correction.
+    sentences = [s.strip() for s in re.split(r"[。！？!?；;\r\n]+", text) if s.strip()]
+    matches = []
+    for sentence in sentences:
+        sentence = re.sub(r"^(?:(?:请|帮我|请帮我)?记住|请记下)[：:,， ]*", "", sentence)
+        for kind, title, pattern in RULES:
+            if re.search(pattern, sentence):
+                matches.append((kind, title, sentence))
+                break
+    if len(matches) != 1 or len(matches[0][2]) > 140:
+        return Choice("skip", "未找到单一简短事实"), ""
+    kind, title, excerpt = matches[0]
+    return Choice("suggest", title, kind), excerpt
+
+
+class SelectionLab:
+    """Isolated in-memory simulation. No path argument or production adapter."""
+
+    def __init__(self, *, clock=monotonic):
+        self._db = ShiguangStore(":memory:")
+        self._db.init()
+        self._db.conn.execute("PRAGMA temp_store=MEMORY")
+        self._clock = clock
+        self._pending: dict[str, Proposal] = {}
+        self._seen: set[tuple[str, str]] = set()
+        self._allowed: set[str] = set()
+        self._muted: set[str] = set()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._pending.clear()
+        self._seen.clear()
+        self._allowed.clear()
+        self._muted.clear()
+        self._db.close()
+
+    @staticmethod
+    def _key(slot):
+        if not isinstance(slot, str) or not _SLOT.fullmatch(slot):
+            raise ValueError("use an opaque topic slot")
+        return "lab." + slot
+
+    def allow_new_preference(self, slot: str, enabled: bool):
+        self._key(slot)
+        if slot not in _LOW_RISK:
+            raise ValueError("no automatic rule for topic")
+        if type(enabled) is not bool:
+            raise ValueError("boolean required")
+        (self._allowed.add if enabled else self._allowed.discard)(slot)
+
+    def _discard(self, slot):
+        self._pending = {k: p for k, p in self._pending.items() if p.slot != slot}
+
+    def pending(self):
+        """Expire on access. No background timer runs in this process."""
+        now = self._clock()
+        self._pending = {k: p for k, p in self._pending.items() if p.expires > now}
+        return tuple(self._pending.values())
+
+    def current(self, slot):
+        return self._db.current_fact(self._key(slot))
+
+    def history(self, slot):
+        rows = self._db.conn.execute(
+            "SELECT id FROM memories WHERE fact_key=? ORDER BY id", (self._key(slot),))
+        return tuple(self._db.get_memory(row[0]) for row in rows)
+
+    def observe(self, *, source: str, turn_id: str, slot: str, text: str, role: str):
+        """Consume a once-only host event. No raw conversation log is retained."""
+        self._key(slot)
+        self.pending()
+        if source not in _CLIENTS or not isinstance(turn_id, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,80}", turn_id):
+            raise ValueError("invalid event metadata")
+        if role != "user":
+            return Choice("skip", "非用户发言")
+        event = (source, turn_id)
+        decision, excerpt = select(text, role=role)
+        # A privacy veto wins even if the source reuses an event ID.
+        if decision.action == "veto":
+            self._discard(slot)
+            self._allowed.discard(slot)
+        elif event in self._seen:
+            return Choice("replay", "事件编号已处理")
+        if not excerpt or slot in self._muted:
+            self._seen.add(event)
+            return decision if not excerpt else Choice("skip", "该主题已停用")
+        head = self.current(slot)
+        base = head.id if head else None
+        pending = [p for p in self._pending.values() if p.slot == slot]
+        if head and head.content == excerpt:
+            self._seen.add(event)
+            return Choice("duplicate", "与当前版本相同", decision.category, version=base)
+        for other in pending:
+            if other.content == excerpt and other.base_id == base:
+                self._seen.add(event)
+                return Choice("duplicate", "已有相同候选", other.category, other.ticket)
+        p = Proposal(uuid4().hex, slot, source, decision.category, decision.reason,
+                     excerpt, base, self._clock() + 900)
+        if (slot in self._allowed and not head and not pending
+                and p.category == "preference" and _within_scope(slot, excerpt)
+                and text.strip().rstrip("。！!") == excerpt):
+            result = self._save(p, "符合授权范围的新偏好")
+        else:
+            self._pending[p.ticket] = p
+            reason = "已有版本或候选，需核对" if head or pending else p.title + "，待确认"
+            result = Choice("review", reason, p.category, p.ticket)
+        self._seen.add(event)
+        return result
+
+    def _save(self, proposal, reason):
+        record, _ = self._db.write_fact(
+            request_id="lab:" + proposal.ticket, source=proposal.source,
+            fact_key=self._key(proposal.slot), base_id=proposal.base_id,
+            title=proposal.title, content=proposal.content, thread=proposal.category)
+        return Choice("saved", reason, proposal.category, version=record.id)
+
+    def decide(self, ticket: str, *, approve: bool):
+        if type(approve) is not bool:
+            raise ValueError("boolean required")
+        self.pending()
+        p = self._pending.get(ticket)
+        if not p:
+            return Choice("invalid", "候选已失效")
+        if not approve:
+            result = Choice("rejected", "候选已丢弃")
+        else:
+            try:
+                result = self._save(p, "已确认")
+            except FactConflict:
+                result = Choice("conflict", "版本已变化，请重新核对")
+        del self._pending[ticket]
+        return result
+
+    def forget(self, slot: str):
+        """Host action. Clear this lab's versions and pending items, mute until exit."""
+        key = self._key(slot)
+        conn = self._db.conn
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for table, col in (("shiguang_requests", "memory_id"), ("memories_fts", "rowid")):
+                conn.execute(f"DELETE FROM {table} WHERE {col} IN "
+                             "(SELECT id FROM memories WHERE fact_key=?)", (key,))
+            conn.execute("DELETE FROM memories WHERE fact_key=?", (key,))
+        self._discard(slot)
+        self._allowed.discard(slot)
+        self._muted.add(slot)
