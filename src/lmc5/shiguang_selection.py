@@ -53,13 +53,48 @@ _TARGETED = re.compile(
     rf"(?:从待审(?:核)?(?:队列|列表|箱)?[里中]?)?{_REMOVE}"
     rf"|(?:取消|撤销|拿掉|移除|去掉|删掉|撤掉)(?:掉|一下|了)?(?:我|我的|待审的)?{_REFERENCE}"
     rf"|(?:取消|撤销)(?:这次的?)?(?:批准|授权|保存|记录|投递))" + _END)
-_ONE_ITEM = re.compile(rf"{_REFERENCE}|第[一二三四五六七八九十0-9]+[条句]")
+_ORDINAL = r"第[一二三四五六七八九十百零两0-9]+[条句]"
+_ONE_ITEM = re.compile(rf"{_REFERENCE}|{_ORDINAL}")
+# A position is not a ticket. Even a unique remaining item need not be
+# the one the speaker saw when they composed this instruction.
+_POSITION_CHANGE = re.compile(
+    rf"(?:{_ORDINAL}(?:消息|记录|候选)?[,、]?(?:先|暂时|请)?(?:{_REMOVE}|撤回|删除)"
+    rf"|(?:{_REMOVE}|撤回|删除)(?:掉|一下)?{_ORDINAL})" + _END)
+# Deferring the delivery step retains the proposal. Match an operation
+# and its object, not every mention of review, submission or waiting.
+_DELIVERY = r"(?:提交|投递|发送|发出(?:去)?)"
+_DEFER = re.compile(
+    rf"(?:(?:别|不要|不必|暂不|先不|暂停|暂缓|不想让你)(?:再|马上|急着)?"
+    rf"(?:把(?:它|{_REFERENCE}|{_ORDINAL}))?{_DELIVERY}"
+    rf"(?:它|{_REFERENCE}|{_ORDINAL})?(?:到记忆库?)?"
+    rf"|(?:先|暂时|现在)(?:别|不要|不)(?:写入(?:记忆库?)?|入库)"
+    rf"|(?:退|转|放|打)回(?:到)?待审(?:核)?(?:区|队列|列表)?"
+    rf"|(?:它|{_REFERENCE}|{_ORDINAL}|这件事)(?:先|暂时)?(?:搁一?搁|放一?放|缓一?缓|搁置)"
+    rf"|(?:先|暂时)(?:搁一搁|缓一缓|搁置))" + _END)
+# Only an entire clause with an explicit external object is exempt.
+# A separate personal directive must still stop an existing approval.
+_OTHER_OBJECT = (
+    rf"(?:(?:我)?(?:发给|寄给|提交给|给)[^,。;!?]{{1,12}}的)?"
+    rf"(?:那份|那封|这份|那条|上一条|{_ORDINAL})?"
+    r"(?:会议邀请|邀请函?|邮件|订单|申请表?|作业|报告|文件|合同|表单|评论)")
+_OTHER_ACTION = r"(?:撤回|取消|删除|撤销|收回|先别提交|不要提交|退回待审)"
+_EXTERNAL = re.compile(
+    rf"(?:我(?:刚才|刚刚|刚|已经|昨天)?|请|麻烦)?"
+    rf"(?:{_OTHER_ACTION}了?{_OTHER_OBJECT}|(?:把)?{_OTHER_OBJECT}{_OTHER_ACTION})(?:了|吧)?")
+_OTHER_ACTOR = re.compile(
+    r"^(?:同事|朋友|他们|他|她|别人|老师|角色)(?:刚才|刚|已经|也)?"
+    rf"(?:撤回|取消|撤销|收回|删除)了?(?:{_REFERENCE}|{_ORDINAL}|{_OTHER_OBJECT})?(?:了|吧)?")
+_DOCUMENT = re.compile(
+    r"(?:说明书|文档|示例|例句|台词|手册|教程|小说|剧本|原文|提示语|例子)"
+    r"(?:里|中|上)?(?:有一[行句条]|写着|写道|原文|是|如下|内容)?[:]")
+_DENY_HOLD = re.compile(
+    r"(?:没(?:有)?|并未|从未|不是|并非|不想|不打算|不用|不必|别|不要)"
+    r"(?:说过?|要求|让你|叫你|请你|要你|要|打算|把|将|先|再|暂时|现在|它|上一条|这条|那条|我){0,6}$")
 # Indirect changes of mind are not permission to erase an item or mute a topic.
 _HESITATION = re.compile(
     rf"(?:^|[。.!?,;、…“”「」『』‘’《》\x22']|但是|不过|其实|还是|要不|那就|{_REFERENCE}(?:先|就)?)"
     rf"(?:算了(?:吧)?(?:,?(?:先)?不用管了)?|不用管了|先别管了|先等等|先放一放"
-    rf"|(?:请|帮我|请帮我)?取消(?:我?{_RECENT})?|{_RECENT}(?:取消|不要了)"
-    rf"|第[一二三四五六七八九十0-9]+[条句]{_REMOVE})"
+    rf"|(?:请|帮我|请帮我)?取消(?:我?{_RECENT})?|{_RECENT}(?:取消|不要了))"
     r"(?:吧|啊|啦|呀|哦)?(?=[,]?$|[。.!?;…“”「」『』‘’《》\x22'])")
 _CORRECTION = re.compile(
     r"更正|纠正|说错了|弄错了|弄反了|说反了|搞反了|记反了|不是这样|并非如此|"
@@ -69,7 +104,7 @@ _REPORTED = re.compile(
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|角色).{0,6}(?:说|提到|写道|告诉我|觉得)|"
     r"[“”「」『』‘’《》\x22]|转述|引用|举例|打个比方")
 _NEGATED = re.compile(
-    r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需|不打算|不必|不再|不(?=取消|撤销))"
+    r"(?:没(?:有)?|并未|从未|并非|不是|不曾|不想|不要|不用|别|无需|不打算|不必|不再|不(?=取消|撤销|撤回|收回|删除))"
     r"[^。.!?,;]{0,18}(?:(?<=[句条说]),)?"
     r"(?:删除|忘掉|撤回|撤销|收回|清除|别记|别存|不要记|更正|说错|弄反|说反|"
     + _REMOVE + r")")
@@ -124,6 +159,8 @@ def _outside_quotes(text):
 
 
 def _control(text):
+    if _DEFER.search(text) or _POSITION_CHANGE.search(text):
+        return "pause"
     if _PRIVATE.search(text):
         return "veto"
     if _TARGETED.search(text) or _CORRECTION.search(text):
@@ -131,6 +168,53 @@ def _control(text):
     if _HESITATION.search(text):
         return "pause"
     return None
+
+
+def _scoped_control(text):
+    """Resolve attribution before applying a control to the whole turn."""
+    action = _control(text)
+    if not action and not re.search(r"但|不过|而我", text):
+        return None
+    outside = _outside_quotes(text)
+    if outside is None:
+        return "pause" if action else None
+    if re.search(r"我说[过的]?[：:]?。.{0,6}(?:是认真的|算数|仍然有效)", outside):
+        return "pause"
+
+    # Preserve "那条，取消吧" and "她说，算了，不用管了". Contrast
+    # and sentence boundaries end the scope of a report or denial.
+    clauses = re.split(
+        r"[。!?;]|(?<!说),(?!不用管了|取消|撤销|不要了)|但是|不过|但|而(?=我)", outside)
+    qualified = outside != text
+    direct = []
+    for clause in clauses:
+        local = _control(clause)
+        if (_REPORTED.search(clause) or _DOCUMENT.search(clause)
+                or _OTHER_ACTOR.fullmatch(clause) or _EXTERNAL.fullmatch(clause)):
+            qualified = True
+            continue
+        if not local:
+            continue
+        hold = _DEFER.search(clause)
+        if hold:
+            if _DENY_HOLD.search(clause[:hold.start()]):
+                qualified = True
+                continue
+        elif _NEGATED.search(clause):
+            qualified = True
+            continue
+        direct.append(local)
+    if not action and not direct:
+        return None
+    if qualified:
+        return "pause" if direct else "skip"
+    # An independent refusal to retain data still takes precedence over
+    # a delivery hold. Never extract a prefix of a mixed control turn.
+    if "veto" in direct:
+        return "veto"
+    if not action or "pause" in direct:
+        return "pause"
+    return action
 
 
 def _needs_target(action, text, count):
@@ -176,24 +260,9 @@ def select(text: str, *, role: str = "user") -> tuple[Choice, str]:
     compact = re.sub(r"\s+", "", clean)
     # Recognise mentions before interpreting an instruction. A quotation alone
     # cannot mute a topic. Ambiguous directions only suspend pending approvals.
-    control = _control(compact)
-    if control:
-        outside = _outside_quotes(compact)
-        if outside is None:
-            return Choice("pause", "引语边界不清，需核对"), ""
-        if outside != compact or _REPORTED.search(compact) or _NEGATED.search(compact):
-            if re.search(r"我说[过的]?[：:]?。.{0,6}(?:是认真的|算数|仍然有效)", outside):
-                return Choice("pause", "需要核对本人引用的指令"), ""
-            # Preserve "那条，取消吧" and reported speech, but always split a
-            # contrast so a denial cannot swallow the user's next instruction.
-            clauses = re.split(
-                r"[。!?;]|(?<!说),(?!不用管了|取消|撤销|不要了)|但是|不过|但|而(?=我)", outside)
-            for clause in clauses:
-                if not _control(clause):
-                    continue
-                if not (_REPORTED.search(clause) or _NEGATED.search(clause)):
-                    return Choice("pause", "引语外另有更正或撤回，需核对"), ""
-            return Choice("skip", "转述或否定操作，未改变既有提议"), ""
+    control = _scoped_control(compact)
+    if control == "skip":
+        return Choice("skip", "转述、其他对象或否定操作，未改变既有提议"), ""
     if control and re.search(r"[?？]|吗|是否|如果|假设|假如", compact):
         return Choice("pause", "指向不明，需要重新核对"), ""
     if control and re.search(r"(?:你|他|她|别人)(?:说|发|写)?的(?:那|这|上)一?[句条]", compact):

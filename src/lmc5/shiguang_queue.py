@@ -350,6 +350,8 @@ class ReviewQueue:
                 for p in old:
                     if not p["uncertain"]:
                         self._rotate(state, p)
+                if not excerpt and any(p["uncertain"] for p in old):
+                    return Choice("uncertain", "须核对原回执，不能确认撤回或补写")
                 if unresolved_control:
                     return Choice("pause", "有待补事件，请核对后明确放弃或停收")
                 # A resolved pause has already invalidated the old tickets.
@@ -375,6 +377,8 @@ class ReviewQueue:
                     return Choice("uncertain", "仅可核对既有回执，不能确认撤回已投递的内容")
                 if not self._cancel(state, slot, choice.action) and sequence is None and slot not in state["barrier"]:
                     state["barrier"].append(slot)
+                if not old:
+                    return Choice(choice.action, "没有匹配的待投递票，若已投递须另走删除流程")
                 return choice
             if self._fingerprint(slot, excerpt) in state["blocked"] and sequence is None:
                 return Choice("skip", "先前已撤回的内容")
