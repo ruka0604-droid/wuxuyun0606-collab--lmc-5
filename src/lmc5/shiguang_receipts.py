@@ -137,10 +137,14 @@ class ReceiptSession:
     def get(self, ticket):
         return self._entries.get(_index(ticket))
 
+    @property
+    def full(self):
+        return len(self._entries) >= MAX_ENTRIES
+
     def reserve(self, ticket, target, digest):
         if self.get(ticket) or _index(ticket) in self._expired:
             raise ValueError("request already registered")
-        if len(self._entries) >= MAX_ENTRIES:
+        if self.full:
             raise OverflowError("receipt ledger full")
         self._entries[_index(ticket)] = dict(status="pending", target=target, payload=digest,
                                               until=self._now + RETENTION)

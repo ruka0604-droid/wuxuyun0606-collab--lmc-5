@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
+import hmac
 import os
 from pathlib import Path
 import secrets
@@ -68,22 +69,51 @@ class Checkpoint:
         finally:
             os.close(fd)
 
-    def begin(self, fd, blob, owner, attempted):
-        """Mark dirty before consulting the clock, handing off or mutating SQLite."""
+    def _preflight(self, epoch):
+        # Policy.recover authenticates the epoch and its queue digest first.
+        return b"P" + hmac.digest(self._context, b"preflight/" + str(epoch).encode(), "sha256")
+
+    def begin(self, fd, blob, owner, epoch, *, passive):
+        """A lookup or send preflight cannot supersede an interrupted operation."""
         stamp = os.pread(fd, 34, 0)
         current = b"C" + sha256(blob).digest()
         remembered = _heads.get(self.identity)
         _heads[self.identity] = None
-        _stamp(fd, b"D" + (sha256(attempted.encode()).digest() if attempted else bytes(32)))
-        if stamp != current:
-            if stamp[:1] == b"D" and len(stamp) == 33:
-                return "interrupted", stamp[1:]
-            return "rollback", None
-        if owner != self.owner or remembered is None:
-            return "restart", None
-        if remembered != current:
-            return "rollback", None
-        return "current", None
+        interrupted = None
+        if stamp == current:
+            if owner != self.owner or remembered is None:
+                mode = "restart"
+            elif remembered != current:
+                mode = "rollback"
+            else:
+                mode = "current"
+        elif (hmac.compare_digest(stamp, self._preflight(epoch))
+              or hmac.compare_digest(stamp, self._preflight(epoch - 1))):
+            # Failure before commit, or after commit + policy but before publish.
+            mode = "preflight"
+        elif stamp[:1] == b"D" and len(stamp) == 33:
+            mode, interrupted = "interrupted", stamp[1:]
+        else:
+            mode = "rollback"
+
+        if mode == "rollback":
+            self.invalidate(fd)
+        elif not passive:
+            # An interrupted mutation may have been a withdrawal.
+            _stamp(fd, b"D" + bytes(32))
+        elif mode != "interrupted":
+            _stamp(fd, self._preflight(epoch))
+        # Leave earlier D evidence intact across repeated failed recovery.
+        return mode, interrupted
+
+    @staticmethod
+    def invalidate(fd):
+        _stamp(fd, b"X" + bytes(32))
+
+    @staticmethod
+    def dispatch(fd, ticket):
+        # Only after durable reservation, before crossing the receiver boundary.
+        _stamp(fd, b"D" + sha256(ticket.encode()).digest())
 
     def publish(self, fd, blob):
         # This must follow, never precede, a successful SQLite commit.
