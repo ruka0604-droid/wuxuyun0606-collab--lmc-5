@@ -8,6 +8,7 @@ import json
 import re
 
 from .models import MemoryRecord
+from .shiguang_receipts import DemoIdentity, payload_hash
 from .store import LIVE_MEMORY_SQL, MemoryStore, _row_to_memory
 
 
@@ -64,6 +65,8 @@ class ShiguangStore(MemoryStore):
             )
         """)
         self.conn.commit()
+        if str(self.path) == ":memory:" and not hasattr(self, "_demo_identity"):
+            self._demo_identity = DemoIdentity(self.conn)
 
     def _recall_candidates(self, query, limit):
         hits = super()._recall_candidates(query, limit)
@@ -102,8 +105,7 @@ class ShiguangStore(MemoryStore):
             raise ValueError("invalid base_id")
         request_id, source, fact_key = request_id.strip(), source.strip(), fact_key.strip()
         title, content, thread = title.strip(), content.strip(), thread.strip()
-        payload = json.dumps([source, fact_key, base_id, title, content, thread])
-        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+        fingerprint = payload_hash(source, fact_key, base_id, title, content, thread)
         if self.conn.in_transaction:
             raise RuntimeError("write_fact requires its own transaction")
         with self.conn:
@@ -148,4 +150,11 @@ class ShiguangStore(MemoryStore):
                 memory_id = base_id
             self.conn.execute("INSERT INTO shiguang_requests VALUES (?,?,?)",
                               (request_id, fingerprint, memory_id))
-            return self.get_memory(memory_id), created
+            identity = getattr(self, "_demo_identity", None)
+            if identity is not None:
+                revision = identity.attest(self.conn, request_id, fingerprint, memory_id)
+            record = self.get_memory(memory_id)
+        if identity is not None:
+            # Pin only committed revisions outside the restorable SQLite image.
+            identity.revision = revision
+        return record, created

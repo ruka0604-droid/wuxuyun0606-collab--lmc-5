@@ -46,21 +46,24 @@ class Checkpoint:
         return _HOST + "." + str(os.getpid())
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, readonly=False):
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            access = os.O_RDONLY if readonly else os.O_RDWR
+            fd = os.open(self.path, access | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
-            _heads[self.identity] = None
+            if not readonly:
+                _heads[self.identity] = None
             raise
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or info.st_uid != os.geteuid() or info.st_mode & 0o077):
                 raise PermissionError("private checkpoint required")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_SH if readonly else fcntl.LOCK_EX)
             yield fd
         except BaseException:
-            _heads[self.identity] = None
+            if not readonly:
+                _heads[self.identity] = None
             raise
         finally:
             os.close(fd)

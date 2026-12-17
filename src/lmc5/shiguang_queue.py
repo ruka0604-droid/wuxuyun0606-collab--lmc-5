@@ -18,15 +18,17 @@ import sqlite3
 import stat
 import time
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .shiguang import FactConflict, ShiguangStore
 from .shiguang_selection import Choice, _needs_target, select
 from .shiguang_guard import Checkpoint
 from .shiguang_policy import Policy
+from .shiguang_receipts import ReceiptLedger, payload_hash, request_id, verified_version
 
 _FILE = "review-lab.sqlite"
-_MAGIC = b"shiguang/review-lab/v4\0"
+_MAGIC = b"shiguang/review-lab/v5\0"
 _MAX_BYTES = 2**21
 _MAX_EVENTS = 8192
 _MAX_RETIRED = 8192
@@ -130,6 +132,7 @@ class ReviewQueue:
         self._clock = clock
         self._guard = Checkpoint(self._path.parent, key + binding)
         self._policy = Policy(self._guard.path, self._box, self._aad)
+        self._receipts = ReceiptLedger(self._guard.path, self._box, self._aad)
 
     @classmethod
     def create(cls, directory, **options):
@@ -146,6 +149,7 @@ class ReviewQueue:
             blob = queue._seal(state)
             db.execute("INSERT INTO sealed VALUES(1,?)", (blob,))
         queue._policy.save(state, blob, create=True)
+        queue._receipts.save({}, create=True)
         queue._guard.create(blob)
         return queue
 
@@ -176,7 +180,7 @@ class ReviewQueue:
         return nonce + self._box.encrypt(nonce, body, self._aad)
 
     @contextmanager
-    def _edit(self, attempted=None):
+    def _edit(self, attempted=None, *, receipts=False):
         with self._guard.locked() as guard, closing(self._connect()) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -189,31 +193,48 @@ class ReviewQueue:
                 restored = self._policy.recover(state, blob)
                 mode, interrupted = self._guard.begin(guard, blob, state["owner"], attempted)
                 now = _time(self._clock)
+                book = self._receipts.open(now)
                 state["owner"] = self._guard.owner
                 if restored or now < state["now"] or mode == "rollback":
                     # Stale or withdrawn data must not be proposed again automatically.
                     state["items"].clear()
                 state["now"] = now
                 pending = {}
+                # On a second recovery failure the dirty marker may have
+                # lost the ticket. A durable reservation still identifies it.
+                recovering_send = mode == "interrupted" and (
+                    interrupted != bytes(32) or any(
+                        p["ready"] and book.get(p["ticket"]) for p in state["items"].values()))
                 for p in state["items"].values():
-                    if p["expires"] <= now:
-                        continue
-                    if mode == "interrupted" and p["ready"]:
-                        if sha256(p["ticket"].encode()).digest() != interrupted:
+                    evidence = book.get(p["ticket"])
+                    if mode == "interrupted" and p["ready"] and not evidence:
+                        if not recovering_send or sha256(p["ticket"].encode()).digest() == interrupted:
+                            # Preserve fail-closed cleanup on interrupted non-send
+                            # operations, or if the attempted ticket lacks proof.
                             continue
-                        # Only look up a receipt, never send to another receiver.
+                    if p["expires"] <= now:
+                        if not evidence and not p["uncertain"]:
+                            book.unsent(p["ticket"])
+                        continue
+                    if evidence:
+                        if evidence["status"] != "pending":
+                            continue
+                        # The ledger survives a second interruption, even if
+                        # the guard no longer names the original attempt.
                         p.update(ready=False, uncertain=True)
-                    elif mode != "current" and not p.get("uncertain"):
+                    elif mode != "current" and not p["uncertain"]:
+                        # Other topics retain the candidate, never its grant.
                         p.update(ready=False, ticket=secrets.token_hex(16))
                     pending[p["ticket"]] = p
                 state["items"] = pending
-                yield state
+                yield (state, book) if receipts else state
                 state["epoch"] += 1
                 fresh = self._seal(state)
                 if db.execute("UPDATE sealed SET body=? WHERE id=1", (fresh,)).rowcount != 1:
                     raise ValueError("invalid queue")
             self._policy.save(state, fresh)
             self._guard.publish(guard, fresh)
+            book.flush()
 
     @staticmethod
     def _matching(state, slot):
@@ -239,8 +260,10 @@ class ReviewQueue:
     def withdraw(self, slot):
         """Only this trusted control mutes the entire topic persistently."""
         _topic(slot)
-        with self._edit() as state:
-            self._cancel(state, slot)
+        with self._edit(receipts=True) as (state, book):
+            for p in self._cancel(state, slot):
+                if not p["uncertain"]:
+                    book.unsent(p["ticket"], withdrawn=True)
             _retire(state, slot)
             if slot not in state["muted"]:
                 state["muted"].append(slot)
@@ -410,15 +433,19 @@ class ReviewQueue:
         """Only a host decision on a live ticket may authorise a write."""
         if type(approve) is not bool or type(hold_overnight) is not bool:
             raise ValueError("boolean required")
-        with self._edit() as state:
+        with self._edit(receipts=True) as (state, book):
             p = state["items"].get(ticket)
             if not p:
-                return Choice("invalid", "候选已失效")
+                if not approve and isinstance(ticket, str) and (entry := book.get(ticket)):
+                    if entry["status"] == "pending":
+                        return Choice("uncertain", "回执待核对，不能确认撤回")
+                return Choice("invalid", "候选已失效，若已送达须另走删除流程")
             if p["uncertain"]:
                 return Choice("uncertain" if not approve else "invalid",
                               "回执待核对，不可再次授权或确认撤回")
             if not approve:
                 del state["items"][ticket]
+                book.unsent(ticket, withdrawn=True)
                 return Choice("rejected", "已撤回指定的未投递候选")
             if _pending(state, p["slot"]):
                 return Choice("pause", "请先处理该主题的待补事件")
@@ -430,33 +457,88 @@ class ReviewQueue:
             p["ready"] = True
             return Choice("ready", "已确认，等待模拟投递", p["category"], ticket)
 
+    def check_receipt(self, ticket, receiver: ShiguangStore, *, for_withdrawal=False):
+        """Pure lookup. No queue edit, grant consumption, receiver writes or retries."""
+        if type(for_withdrawal) is not bool:
+            raise ValueError("boolean required")
+        unknown = Choice("uncertain", "无可验证回执，不能确认未送达或补写")
+        if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{32}", ticket):
+            return unknown
+        try:
+            with self._guard.locked(readonly=True):
+                entry = self._receipts.open(_time(self._clock)).get(ticket)
+                if not entry:
+                    return unknown
+                if entry["status"] == "withdrawn":
+                    return Choice("withdrawn", "未投递已撤回")
+                if entry["status"] == "not_sent":
+                    return Choice("not_sent", "确认未发送")
+                if type(receiver) is not ShiguangStore:
+                    return unknown
+                version = verified_version(receiver, ticket, entry)
+                if version is None:
+                    return unknown
+                if for_withdrawal:
+                    return Choice("deletion_required", "已送达，须另走删除流程", version=version)
+                return Choice("delivered", "原端回执已核实", version=version)
+        except (InvalidTag, OSError, ValueError, KeyError, TypeError):
+            return Choice("isolated", "凭证不可核实，隔离并保留现场")
+
     def deliver_demo(self, ticket, receiver: ShiguangStore):
-        """An uncertain operation can only be reconciled by reading its existing receipt."""
-        if type(receiver) is not ShiguangStore or any(
-                row[2] for row in receiver.conn.execute("PRAGMA database_list")):
+        """Send once or acknowledge an interrupted attempt. For reads use check_receipt."""
+        if type(receiver) is not ShiguangStore or not _memory_only(receiver):
             raise ValueError("only an in-memory demo receiver is permitted")
         if not isinstance(ticket, str) or not re.fullmatch("[0-9a-f]{32}", ticket):
             return Choice("invalid", "无效票据")
-        with self._edit(attempted=ticket) as state:
+        with self._edit(attempted=ticket, receipts=True) as (state, book):
             p = state["items"].get(ticket)
-            if p and p["uncertain"]:
-                row = receiver.conn.execute(
-                    "SELECT memory_id FROM shiguang_requests WHERE request_id=?",
-                    ("queue-lab:" + ticket,)).fetchone()
-                if row is None:
-                    return Choice("uncertain", "未找到原回执，禁止补写")
-                del state["items"][ticket]
-                return Choice("reconciled", "已核对现有回执", p["category"], version=row[0])
-            if not p or not p["ready"]:
+            entry = book.get(ticket)
+            if entry and entry["status"] == "pending":
+                version = verified_version(receiver, ticket, entry)
+                if version is None:
+                    return Choice("uncertain", "未核实原回执，禁止补写")
+                state["items"].pop(ticket, None)
+                book.delivered(ticket, version)
+                return Choice("reconciled", "已核对现有回执", p["category"] if p else "",
+                              version=version)
+            if entry or not p or not p["ready"] or p["uncertain"]:
                 return Choice("invalid", "无可投递的已确认项")
+            data = dict(source=p["source"], fact_key="lab." + p["slot"], base_id=p["base_id"],
+                        title=p["title"], content=p["content"], thread=p["category"])
+            target = receiver._demo_identity.target(receiver.conn)
+            book.reserve(ticket, target, payload_hash(**data))
+            # The durable reservation may itself have outlived the grant.
+            now = _time(self._clock)
+            if now < state["now"] or now >= p["expires"]:
+                book.refused(ticket)
+                if now < state["now"]:
+                    state["items"].clear()
+                else:
+                    del state["items"][ticket]
+                return Choice("invalid", "发送前审批已过期或时钟回退")
             try:
-                record, created = receiver.write_fact(
-                    source=p["source"], request_id="queue-lab:" + ticket,
-                    fact_key="lab." + p["slot"], base_id=p["base_id"],
-                    title=p["title"], content=p["content"], thread=p["category"])
+                record, created = receiver.write_fact(request_id=request_id(ticket), **data)
             except FactConflict:
+                existing = receiver.conn.execute(
+                    "SELECT 1 FROM main.shiguang_requests WHERE request_id=?",
+                    (request_id(ticket),)).fetchone()
+                if existing is None:
+                    book.refused(ticket)
                 del state["items"][ticket]
-                return Choice("conflict", "基准版本已变化，须重新读取并提议")
+                return Choice("conflict", "版本或请求冲突，须重新读取并核对")
+            version = verified_version(receiver, ticket, book.get(ticket))
+            if version is None or version != record.id:
+                p.update(ready=False, uncertain=True)
+                return Choice("uncertain", "未核实原回执，禁止补写")
+            book.delivered(ticket, version)
             del state["items"][ticket]
             return Choice("sent", "模拟写入成功" if created else "无需新增版本",
-                          p["category"], version=record.id)
+                          p["category"], version=version)
+
+
+def _memory_only(receiver):
+    try:
+        return str(receiver.path) == ":memory:" and not any(
+            row[2] for row in receiver.conn.execute("PRAGMA database_list"))
+    except sqlite3.Error:
+        return False
