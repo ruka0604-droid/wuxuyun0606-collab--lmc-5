@@ -84,3 +84,71 @@ def test_no_prefix_even_when_repeating_an_approved_fact(approved, suffix):
     assert observe(q, message, 2).action == "pause"
     assert reopen().deliver_demo(old, db).action == "invalid"
     assert not db.list_recent()
+
+
+@pytest.mark.parametrize("message", [
+    "先别同步到另一台设备", "上一条先别发送出去我过会儿再决定",
+    "我刚才点头太早了，先把刚才那条留在这里，不要传到对面",
+    "先别向另一端发送刚刚那条记忆", "这条同步请延后一会儿",
+    "朋友说过，上一条先别发。我这边先暂停同步这一条",
+    "朋友说撤回吧我想先暂停同步这一条", "她说照常我自己这条先别同步到另一台设备",
+    "刚才的日记已经寄出。上一条记忆先别同步到另一部手机",
+    "我喜欢写日记上一条先别同步到另一台设备", "我没有同意你同步上一条记忆",
+    "不要往另一台电脑传送这条记忆", "请别把它同步到另外一台设备等我确认",
+    "我从没指示你删除上一条记忆，但这条同步请推迟片刻",
+])
+def test_transport_hold_reapproval(approved, message):
+    q, reopen, db, old, other = approved
+    before = next(i for i in q.items() if i.ticket == old)
+    assert observe(q, message, 2).action == "pause"
+    q = reopen()
+    fresh, = [i for i in q.items() if i.slot == "drink"]
+    assert fresh.ticket != old and not fresh.ready
+    assert (fresh.content, fresh.expires) == (before.content, before.expires)
+    assert q.deliver_demo(old, db).action == "invalid"
+    # Natural-language resumption cannot confer approval.
+    assert observe(q, "刚才那条记忆照常提交", 3).action == "skip"
+    assert reopen().deliver_demo(fresh.ticket, db).action == "invalid"
+    assert not db.list_recent()
+    assert q.decide(fresh.ticket, approve=True).action == "ready"
+    assert observe(q, message, 2).action == "replay"
+    assert reopen().deliver_demo(fresh.ticket, db).action == "sent"
+    assert reopen().deliver_demo(fresh.ticket, db).action == "invalid"
+    assert reopen().deliver_demo(other, db).action == "sent"
+    assert len(db.list_recent()) == 2
+
+
+@pytest.mark.parametrize("message", [
+    "朋友说过，上一条先别发", "朋友提到，先别同步到另一台设备",
+    "老师写道，上一条先别发送出去我过会儿再决定",
+    "他只说过，上一条先别发。我这条照常。",
+    "她说过：『先别向另一端发送刚刚那条记忆』。",
+    "我没有指示你删除上一条记忆", "我从没同意你删除上一条记忆",
+    "我没有授权你删除上一条记忆", "我没说请先别同步到对端",
+    "不用暂停同步，刚才那条记忆照常提交", "这份作业还没写完。先别把它同步到另一台设备",
+    "先别把日记同步到另一台设备", "先别同步照片，记忆照常", "先别向另一端发送作业",
+])
+def test_transport_mention_preserves_approval(approved, message):
+    q, reopen, db, old, other = approved
+    assert observe(q, message, 2).action == "skip"
+    assert {i.ticket for i in reopen().items() if i.ready} == {old, other}
+    assert reopen().deliver_demo(old, db).action == "sent"
+    assert reopen().deliver_demo(old, db).action == "invalid"
+
+
+@pytest.mark.parametrize("message", [
+    "先别向另一端发送刚刚那条记忆", "先别同步到另一台设备", "这条同步请延后一会儿",
+])
+def test_transport_does_not_choose_between_same_topic_items(approved, message):
+    q, reopen, db, old, other = approved
+    second = observe(q, "我喜欢喝白茶", 2)
+    before = {i.content: i.expires for i in q.items() if i.slot == "drink"}
+    assert len(before) == 2
+    assert observe(q, message, 3).action == "pause"
+    q = reopen()
+    pending = [i for i in q.items() if i.slot == "drink"]
+    assert {i.content: i.expires for i in pending} == before
+    assert all(not i.ready and i.ticket not in {old, second.ticket} for i in pending)
+    assert q.deliver_demo(old, db).action == "invalid"
+    assert q.deliver_demo(other, db).action == "sent"
+    assert len(db.list_recent()) == 1

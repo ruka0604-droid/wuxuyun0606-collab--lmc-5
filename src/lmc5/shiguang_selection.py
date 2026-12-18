@@ -64,13 +64,39 @@ _POSITION_CHANGE = re.compile(
     rf"|(?:{_REMOVE}|撤回|删除)(?:这|那)?(?:[两三四五六七八九十0-9]+[条句]中的?)?(?:前|后|最后)一[条句](?:记忆|记录)?)" + _END)
 # Deferring the delivery step retains the proposal. Match an operation
 # and its object, not every mention of review, submission or waiting.
-_DESTINATION = r"(?:另一(?:个)?(?:端|设备|平台)|对端|记忆库?)"
-_DELIVERY = rf"(?:提交|投递|发送|发出(?:去)?|往外发|外发|同步|发给{_DESTINATION}|发)"
+# Separate the transport predicate from the object being moved. A peer
+# before the verb (向…发送) and a destination after it (同步到…) have
+# the same role. Neither is the proposal or a request to erase it.
+_PEER = r"(?:另(?:外)?一(?:个|台|部)?(?:端|设备|平台|手机|电脑)|对端|对面|另一边|记忆库?)"
+_ROUTE = rf"(?:向|往|给|到|至){_PEER}"
+_TRANSFER = r"(?:提交|投递|发(?:送)?(?:出去?)?|往外发|外发|同步|传送|传)"
+_DELAY = r"(?:推迟|延后|暂缓|暂停|缓一缓)(?:一下|一会儿?|片刻)?"
+_OTHER_OBJECT = (
+    rf"(?:我的|你的|他的|她的)?(?:(?:我)?(?:刚才|刚刚|刚|已经)?(?:发给|寄给|提交给|给)[^,。;!?]{{1,12}}的)?"
+    rf"(?:那份|那封|这份|那条|上一条|{_ORDINAL})?"
+    r"(?:报名链接|链接|会议邀请|邀请函?|邮件|订单|申请表?|作业|报告|文件|合同|表单|评论)")
+_EXTERNAL_NOUN = rf"(?:{_OTHER_OBJECT}|照片|相册|日记|附件|课件|视频)"
+_EXTERNAL_TOPIC = re.compile(rf"(?:这|那)?(?:份|个|封|张|本|条)?{_EXTERNAL_NOUN}")
+_LOCAL_TOPIC = re.compile(rf"{_REFERENCE}|{_ORDINAL}|记忆|候选|待审")
+_ANAPHORA = re.compile(r"它|这个|那个")
+_OBJECT = rf"(?:它|这个|那个|记忆|{_REFERENCE}|{_ORDINAL}(?:记忆|记录)?|{_EXTERNAL_TOPIC.pattern})"
+# Withholding permission to send is a hold. Denying permission to
+# delete is not a request to delete. Resolve this at the verb, not across
+# the sentence with a general negative-word search.
+_STOP_TRANSFER = (
+    r"(?:别|不要|不必|暂不|先不|暂停|暂缓|不想让你|不希望你|"
+    r"(?:没(?:有)?|未|不)(?:同意|批准|允许|授权)你?)")
+# Restrict unpunctuated continuations to a change of clause, never a
+# partial noun match (e.g. 别发邮件 or 别同步作业).
+_LATER = r"(?=(?:等我|我(?:过会儿?|一会儿?|稍后|待会儿?|再|还|想|晚点)|等下再))"
+_TRANSPORT = re.compile(
+    rf"(?:{_STOP_TRANSFER}(?:再|马上|急着)?"
+    rf"(?:把{_OBJECT})?(?:{_ROUTE})?{_TRANSFER}(?:{_OBJECT})?"
+    rf"(?:(?:到|至|给){_PEER}|{_PEER})?"
+    rf"|{_TRANSFER}(?:{_OBJECT})?(?:请|先|暂时)?{_DELAY})"
+    rf"(?:{_END}|{_LATER})")
 _DEFER = re.compile(
-    rf"(?:(?:别|不要|不必|暂不|先不|暂停|暂缓|不想让你)(?:再|马上|急着)?"
-    rf"(?:把(?:它|这个|{_REFERENCE}|{_ORDINAL}))?{_DELIVERY}"
-    rf"(?:它|这个|记忆|{_REFERENCE}|{_ORDINAL})?(?:到{_DESTINATION})?"
-    rf"|(?:暂且|暂时|先)?(?:压|留|放)在待审(?:核)?(?:箱|区|列表|队列)?[里中]?"
+    rf"(?:(?:暂且|暂时|先)?(?:压|留|放)在待审(?:核)?(?:箱|区|列表|队列)?[里中]?"
     rf"(?:等我(?:点头|确认|同意|批准)再(?:发|提交|投递))?"
     rf"|(?:先|暂时|现在)(?:别|不要|不)(?:写入(?:记忆库?)?|入库)"
     rf"|(?:退|转|放|打)回(?:到)?待审(?:核)?(?:区|队列|列表)?"
@@ -79,10 +105,6 @@ _DEFER = re.compile(
     rf"|(?:^|{_REFERENCE}|只是|先|请)(?:暂缓|暂停)(?:一下)?)" + _END)
 # Only an entire clause with an explicit external object is exempt.
 # A separate personal directive must still stop an existing approval.
-_OTHER_OBJECT = (
-    rf"(?:我的|你的|他的|她的)?(?:(?:我)?(?:刚才|刚刚|刚|已经)?(?:发给|寄给|提交给|给)[^,。;!?]{{1,12}}的)?"
-    rf"(?:那份|那封|这份|那条|上一条|{_ORDINAL})?"
-    r"(?:报名链接|链接|会议邀请|邀请函?|邮件|订单|申请表?|作业|报告|文件|合同|表单|评论)")
 _OTHER_ACTION = r"(?:撤回|取消|删除|撤销|收回|(?:先)?(?:别|不要)(?:提交|发|发送|投递|同步)|退回待审)"
 _EXTERNAL = re.compile(
     rf"(?:我(?:刚才|刚刚|刚|已经|昨天)?|请|麻烦)?(?:不|没有|没|并未)?"
@@ -97,7 +119,7 @@ _DOCUMENT = re.compile(
 # another verb or an arbitrary stretch of text (e.g. 没空解释).
 _DENIAL = re.compile(
     r"(?:没(?:有)?|并未|从未|不曾|不是|并非|不想|不打算|不用|不必|别|不要|无需|不再|不)"
-    rf"(?:说过?|要求你?|让你|叫你|他|她|请你?|麻烦你?|帮我|要你|要|打算|把|将|先|再|暂时|现在|它|我|"
+    rf"(?:说过?|(?:要求|指示|同意|授权|允许|命令)过?你?|让你|叫你|他|她|请你?|麻烦你?|帮我|要你|要|打算|把|将|先|再|暂时|现在|它|我|"
     rf"{_REFERENCE}|{_ORDINAL}|从待审(?:核)?(?:箱|列表|队列)?[里中]?|,){{0,8}}$")
 # Indirect changes of mind are not permission to erase an item or mute a topic.
 _HESITATION = re.compile(
@@ -164,8 +186,12 @@ def _outside_quotes(text):
     return None if stack else "".join(outside)
 
 
+def _hold(text):
+    return _TRANSPORT.search(text) or _DEFER.search(text)
+
+
 def _control(text):
-    if _DEFER.search(text) or _POSITION_CHANGE.search(text):
+    if _hold(text) or _POSITION_CHANGE.search(text):
         return "pause"
     if _PRIVATE.search(text):
         return "veto"
@@ -179,9 +205,9 @@ def _control(text):
 # Preserve boundaries through the classification step. In particular a
 # reported instruction and a later personal one may share a single turn.
 _BOUNDARY = re.compile(
-    r"[。!?;\r\n]|(?<!说),(?!不用管了|取消|撤销|不要了)|但是|不过|可是|但|而是|而(?=我)"
+    r"[。!?;\r\n]|(?<!说)(?<!说过)(?<!提到)(?<!写道),(?!不用管了|取消|撤销|不要了)|但是|不过|可是|但|而是|而(?=我)"
     rf"|只(?=(?:想|要|是|请)?(?:撤回|删除|收回|取消|撤销|{_REFERENCE}))"
-    r"|(?<=[吧了呀哦条句])(?=我(?:自己|这条|那条|现在|想让|要把|要撤回))"
+    r"|(?<=[吧了呀哦条句发送步去])(?=我(?:自己|这条|那条|现在|想让|要把|要撤回|的决定))"
     r"|(?:(?<=提交)|(?<=发)|(?<=投递)|(?<=发送)|(?<=同步))(?=我(?:还|再|想))")
 _DISMISS_REPORT = re.compile(r"^(?:别管|不管|无论)(?:朋友|同事|他|她|别人)(?:怎么说|说什么)")
 
@@ -199,17 +225,51 @@ class _Intent:
         return self.speaker == "user" and self.target == "memory" and not self.negated
 
 
-def _interpret_clause(clause):
+_PERSONAL = re.compile(r"(?:至于|而我|我自己|我这边|我的决定|我决定|我现在|我想先)")
+_REPORT_LEAD = re.compile(r"(?:说过?|提到|写道)[,:]?$")
+
+
+def _clauses(outside):
+    for part in _BOUNDARY.split(outside):
+        if not part:
+            continue
+        # After reported speech the author can take the floor again
+        # without punctuation. Keep the content of "朋友说我…" attributed.
+        report = _REPORTED.search(part) or _DOCUMENT.search(part)
+        if report:
+            pivot = _PERSONAL.search(part, report.end())
+            if pivot and not _REPORT_LEAD.search(part[:pivot.start()]):
+                yield part[:pivot.start()]
+                part = part[pivot.start():]
+        yield part
+
+
+def _external_transfer(clause, transfer, previous_external):
+    # Bind the object inside this operation or in the topical position.
+    # Incidental nouns earlier in the turn cannot hide an explicit hold.
+    if _LOCAL_TOPIC.search(clause):
+        return False
+    if _EXTERNAL_TOPIC.search(transfer.group()):
+        return True
+    prefix = clause[:transfer.start()]
+    if re.fullmatch(rf"(?:请|麻烦|先|把)*{_EXTERNAL_TOPIC.pattern}(?:请|先|暂时)*", prefix):
+        return True
+    return previous_external and bool(_ANAPHORA.search(clause))
+
+
+def _interpret_clause(clause, external_topic=False):
     clause = _DISMISS_REPORT.sub("", clause)
     action = _control(clause)
     if (_REPORTED.search(clause) or _DOCUMENT.search(clause)
             or _OTHER_ACTOR.fullmatch(clause)):
         return _Intent(action or "skip", speaker="other")
-    if _EXTERNAL.fullmatch(clause):
+    transfer = _TRANSPORT.search(clause)
+    if _EXTERNAL.fullmatch(clause) or (
+            transfer and _external_transfer(clause, transfer, external_topic)):
         return _Intent(action or "skip", target="external")
     if not action:
         return None
-    operation = _DEFER.search(clause) or _OPERATION.search(clause)
+    operation = transfer or _DEFER.search(clause) or _OPERATION.search(clause)
     denied = bool(operation and _DENIAL.search(clause[:operation.start()]))
     return _Intent(action, negated=denied)
 
@@ -226,10 +286,12 @@ def _scoped_control(text):
     qualified = outside != text
     mentioned = False
     direct = set()
-    for part in _BOUNDARY.split(outside):
-        if not part:
-            continue
-        intent = _interpret_clause(part)
+    external_topic = False
+    for part in _clauses(outside):
+        intent = _interpret_clause(part, external_topic)
+        external_topic = bool(_EXTERNAL_TOPIC.search(part) and
+                              not _LOCAL_TOPIC.search(part) and
+                              not (intent and intent.speaker == "other"))
         if intent is None:
             continue
         if intent.direct:
