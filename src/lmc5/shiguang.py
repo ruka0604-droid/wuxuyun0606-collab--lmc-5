@@ -8,7 +8,7 @@ import json
 import re
 
 from .models import MemoryRecord
-from .shiguang_receipts import DemoIdentity, payload_hash
+from .shiguang_receipts import DemoIdentity, entered_receiver, payload_hash
 from .store import LIVE_MEMORY_SQL, MemoryStore, _row_to_memory
 
 
@@ -98,6 +98,8 @@ class ShiguangStore(MemoryStore):
                    base_id: int | None, title: str, content: str,
                    thread: str = "other") -> tuple[MemoryRecord, bool]:
         """Compare and append atomically. A retry returns its original row, possibly historical."""
+        if hasattr(self, "_demo_identity"):
+            entered_receiver(request_id)
         for field in (request_id, source, fact_key, title, content, thread):
             if not isinstance(field, str) or not field.strip():
                 raise ValueError("required non-empty string")

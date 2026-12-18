@@ -5,6 +5,8 @@ the queue guard. A mismatched pair is isolated, never silently reinitialized.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -173,3 +175,23 @@ class ReceiptSession:
     def flush(self):
         if self._dirty:
             self._ledger.save(self._entries)
+
+
+# The marker before the call cannot prove entry. Only the opt-in demo receiver
+# can acknowledge invocation, before touching its own database.
+_invocation = ContextVar("demo_invocation", default=None)
+
+
+@contextmanager
+def record_invocation(request, callback):
+    token = _invocation.set((request, callback))
+    try:
+        yield
+    finally:
+        _invocation.reset(token)
+
+
+def entered_receiver(request):
+    active = _invocation.get()
+    if active is not None and active[0] == request:
+        active[1]()
