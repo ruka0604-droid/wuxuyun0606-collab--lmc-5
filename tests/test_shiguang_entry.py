@@ -608,3 +608,17 @@ def test_competing_parser_cannot_take_prior_order_reservation(lab, monkeypatch):
         assert pending.result(10).action in {"stale", "conflict"}
     assert q.decide(chosen.ticket, approve=True).action == "ready"
     assert q.deliver_demo(chosen.ticket, db).action == "sent"
+
+
+def test_matching_excerpt_cannot_release_the_rest_of_an_envelope(lab):
+    q, reopen, db, _ = lab
+    a = ready(q, seq=1)
+    msg = event(text="我喜欢喝绿茶。先别提交哈", seq=2)
+    assert q.observe(**msg).action == "pause"
+    assert status(q) == "pending"
+    assert reopen().deliver_demo(a, db).action == "invalid"
+    assert not db.list_recent()
+    assert q.hold_entry(q.accept_entry(**msg)).action == "pause"
+    item, = reopen().items()
+    assert item.ticket != a and not item.ready and not item.frozen
+    assert q.deliver_demo(a, db).action == "invalid"

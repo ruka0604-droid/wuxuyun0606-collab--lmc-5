@@ -506,6 +506,11 @@ class ReviewQueue:
                     if fresh:
                         return fresh
                 return Choice("pause", "解析结果已过时，须按原事件重新核对")
+            # Matching an excerpt cannot account for the omitted part of the
+            # envelope. In particular, a duplicate prefix must not unlock a grant.
+            if (excerpt and excerpt != text
+                    and any(p["ready"] for p in self._matching(state, slot))):
+                return Choice("pause", "解析仅覆盖部分原消息，维持冻结，须人工核对")
             if not excerpt and choice.action not in {"veto", "retract", "pause"}:
                 # A generic skip supplies no evidence that the user intended
                 # to leave an existing approval intact.
