@@ -152,3 +152,70 @@ def test_transport_does_not_choose_between_same_topic_items(approved, message):
     assert q.deliver_demo(old, db).action == "invalid"
     assert q.deliver_demo(other, db).action == "sent"
     assert len(db.list_recent()) == 1
+
+
+@pytest.mark.parametrize("message", [
+    "刚才那条记忆等我明天确认再同步到另一端",
+    "这条先别上传到另一端我晚点再确认",
+    "没有我的再次确认，不要把刚才那条记忆同步过去",
+    "这条记忆先只留在本机，另一端等我点头再发",
+    "请先不要把上一条记忆推送到另一端",
+    "等我明天再次批准后才能把这条记忆推送到另一台设备",
+    "我的照片可以传。刚才那条记忆只保留在本地我明天再决定",
+    "我撤回的是律师邮件，不是刚才那条记忆。这条先别上传。",
+    "编辑留言：记忆照常。我自己这条等我点头再传",
+    "同事回复：可以发。等我稍后决定再投递这条记忆",
+    "我喜欢喝白茶。先别上传我明天再决定",
+])
+def test_wait_for_new_consent_is_not_removal(approved, message):
+    q, reopen, db, old, other = approved
+    original = next(i for i in q.items() if i.ticket == old)
+    assert select(message)[1] == ""
+    assert observe(q, message, 2).action == "pause"
+    q = reopen()
+    fresh, = [i for i in q.items() if i.slot == "drink"]
+    assert (fresh.content, fresh.expires) == (original.content, original.expires)
+    assert fresh.ticket != old and not fresh.ready
+    assert observe(q, "照常就好", 3).action == "skip"
+    for ticket in (old, fresh.ticket):
+        assert reopen().deliver_demo(ticket, db).action == "invalid"
+    assert not db.list_recent()
+    assert q.decide(fresh.ticket, approve=True).action == "ready"
+    assert observe(q, message, 2).action == "replay"
+    assert reopen().deliver_demo(fresh.ticket, db).action == "sent"
+    assert reopen().deliver_demo(fresh.ticket, db).action == "invalid"
+    assert reopen().deliver_demo(other, db).action == "sent"
+
+
+@pytest.mark.parametrize("message", [
+    "我撤回的是律师邮件，不是刚才那条记忆",
+    "我删除的是那张发票，并不是上一条记忆",
+    "刚才那张收据先别上传到另一端，记忆照常",
+    "编辑留言：上一条记忆先不要同步到另一端。那是他的话，不是我的决定。",
+    "老师回复：我自己的记忆只留在本机。",
+    "我的照片只保留在本地",
+    "我没说要等我明天点头再上传",
+    "同事说过，等我明天确认后再发。",
+])
+def test_wait_applies_only_to_owner_and_memory(approved, message):
+    q, reopen, db, old, other = approved
+    assert observe(q, message, 2).action == "skip"
+    assert {i.ticket for i in reopen().items() if i.ready} == {old, other}
+    assert reopen().deliver_demo(old, db).action == "sent"
+    assert reopen().deliver_demo(old, db).action == "invalid"
+
+
+def test_local_only_does_not_pick_or_extend_a_candidate(approved):
+    q, reopen, db, old, other = approved
+    alt = observe(q, "我喜欢喝白茶", 2)
+    before = {i.content: i.expires for i in q.items() if i.slot == "drink"}
+    assert len(before) == 2
+    assert observe(q, "先只留在本机，等我再次点头再同步", 3).action == "pause"
+    q = reopen()
+    pending = [i for i in q.items() if i.slot == "drink"]
+    assert {i.content: i.expires for i in pending} == before
+    assert all(not i.ready and i.ticket not in (old, alt.ticket) for i in pending)
+    for t in (old, alt.ticket):
+        assert q.deliver_demo(t, db).action == "invalid"
+    assert q.deliver_demo(other, db).action == "sent"
+    assert len(db.list_recent()) == 1

@@ -69,14 +69,14 @@ _POSITION_CHANGE = re.compile(
 # the same role. Neither is the proposal or a request to erase it.
 _PEER = r"(?:另(?:外)?一(?:个|台|部)?(?:端|设备|平台|手机|电脑)|对端|对面|另一边|记忆库?)"
 _ROUTE = rf"(?:向|往|给|到|至){_PEER}"
-_TRANSFER = r"(?:提交|投递|发(?:送)?(?:出去?)?|往外发|外发|同步|传送|传)"
+_TRANSFER = r"(?:提交|投递|发(?:送)?(?:出去?)?|往外发|外发|同步|推送|上传|传送|传)"
 _DELAY = r"(?:推迟|延后|暂缓|暂停|缓一缓)(?:一下|一会儿?|片刻)?"
 _OTHER_OBJECT = (
     rf"(?:我的|你的|他的|她的)?(?:(?:我)?(?:刚才|刚刚|刚|已经)?(?:发给|寄给|提交给|给)[^,。;!?]{{1,12}}的)?"
     rf"(?:那份|那封|这份|那条|上一条|{_ORDINAL})?"
     r"(?:报名链接|链接|会议邀请|邀请函?|邮件|订单|申请表?|作业|报告|文件|合同|表单|评论)")
-_EXTERNAL_NOUN = rf"(?:{_OTHER_OBJECT}|照片|相册|日记|附件|课件|视频)"
-_EXTERNAL_TOPIC = re.compile(rf"(?:这|那)?(?:份|个|封|张|本|条)?{_EXTERNAL_NOUN}")
+_EXTERNAL_NOUN = rf"(?:{_OTHER_OBJECT}|照片|相册|日记|附件|课件|视频|收据|发票)"
+_EXTERNAL_TOPIC = re.compile(rf"(?:这|那)?(?:份|个|封|张|本|条)?(?:(?:我|律师|客户|同事)的?)?{_EXTERNAL_NOUN}")
 _LOCAL_TOPIC = re.compile(rf"{_REFERENCE}|{_ORDINAL}|记忆|候选|待审")
 _ANAPHORA = re.compile(r"它|这个|那个")
 _OBJECT = rf"(?:它|这个|那个|记忆|{_REFERENCE}|{_ORDINAL}(?:记忆|记录)?|{_EXTERNAL_TOPIC.pattern})"
@@ -88,13 +88,21 @@ _STOP_TRANSFER = (
     r"(?:没(?:有)?|未|不)(?:同意|批准|允许|授权)你?)")
 # Restrict unpunctuated continuations to a change of clause, never a
 # partial noun match (e.g. 别发邮件 or 别同步作业).
-_LATER = r"(?=(?:等我|我(?:过会儿?|一会儿?|稍后|待会儿?|再|还|想|晚点)|等下再))"
-_TRANSPORT = re.compile(
-    rf"(?:{_STOP_TRANSFER}(?:再|马上|急着)?"
+_WHEN = r"(?:明天|稍后|晚点|下次|过会儿?|一会儿?|待会儿?)"
+_LATER = rf"(?=(?:等我|我(?:{_WHEN}|再|还|想)|等下再))"
+# The same transfer can be prohibited now, conditional on a future
+# decision, or deferred after the verb. None of these grants permission.
+_WAIT_FOR_OWNER = (
+    rf"(?:等(?:到)?|待)我(?:自己|本人)?{_WHEN}?(?:重新|再次)?"
+    r"(?:点头|同意|确认|批准|决定)(?:以后|之后|后|了)?(?:才能|才可|才|再)")
+_DISPATCH = (
     rf"(?:把{_OBJECT})?(?:{_ROUTE})?{_TRANSFER}(?:{_OBJECT})?"
-    rf"(?:(?:到|至|给){_PEER}|{_PEER})?"
-    rf"|{_TRANSFER}(?:{_OBJECT})?(?:请|先|暂时)?{_DELAY})"
-    rf"(?:{_END}|{_LATER})")
+    rf"(?:(?:到|至|给)?{_PEER}|过去|出去)?")
+_LOCAL_ONLY = r"(?:仅|只)(?:保留|保存|留|存|放)在(?:本机|本地|这一?端|这台设备)"
+_TRANSPORT = re.compile(
+    rf"(?:(?:{_STOP_TRANSFER}(?:再|马上|急着)?|{_WAIT_FOR_OWNER}){_DISPATCH}"
+    rf"|{_TRANSFER}(?:{_OBJECT})?(?:请|先|暂时)?{_DELAY}"
+    rf"|{_LOCAL_ONLY})(?:{_END}|{_LATER})")
 _DEFER = re.compile(
     rf"(?:(?:暂且|暂时|先)?(?:压|留|放)在待审(?:核)?(?:箱|区|列表|队列)?[里中]?"
     rf"(?:等我(?:点头|确认|同意|批准)再(?:发|提交|投递))?"
@@ -132,6 +140,7 @@ _CORRECTION = re.compile(
     r"(?:收回|撤销)(?:那|这|前|上|我|原|刚|之前|了|批准|授权|保存|记录|$)|我(?:还是|要|想|决定)?收回|"
     r"开玩笑的|随口一说|不对劲|刚才.{0,8}不对|上一句.{0,8}不对|不是真的")
 _REPORTED = re.compile(
+    r"^(?:编辑|同事|老师|朋友|他|她)(?:留言|回复|写道|说过?)[:]|"
     r"(?:同事|朋友|他们|他|她|别人|邻居|同学|家人|老师|角色).{0,6}(?:说|提到|写道|告诉我|觉得)|"
     r"[“”「」『』‘’《》\x22]|转述|引用|举例|打个比方")
 _OPERATION = re.compile(
@@ -226,7 +235,7 @@ class _Intent:
 
 
 _PERSONAL = re.compile(r"(?:至于|而我|我自己|我这边|我的决定|我决定|我现在|我想先)")
-_REPORT_LEAD = re.compile(r"(?:说过?|提到|写道)[,:]?$")
+_REPORT_LEAD = re.compile(r"(?:说过?|提到|写道|留言|回复)[,:]?$")
 
 
 def _clauses(outside):
@@ -252,18 +261,28 @@ def _external_transfer(clause, transfer, previous_external):
     if _EXTERNAL_TOPIC.search(transfer.group()):
         return True
     prefix = clause[:transfer.start()]
-    if re.fullmatch(rf"(?:请|麻烦|先|把)*{_EXTERNAL_TOPIC.pattern}(?:请|先|暂时)*", prefix):
+    if re.fullmatch(rf"(?:刚才|刚刚|请|麻烦|先|把){{0,4}}{_EXTERNAL_TOPIC.pattern}(?:请|先|暂时)*", prefix):
         return True
     return previous_external and bool(_ANAPHORA.search(clause))
 
 
-def _interpret_clause(clause, external_topic=False):
+# Bind a contrast to the selected object, not to the object explicitly
+# excluded in the next clause. Only consume a complete, bounded contrast.
+_EXTERNAL_FOCUS = re.compile(
+    rf"(?:我)?(?:撤回|取消|删除|收回)的是{_EXTERNAL_TOPIC.pattern}")
+_EXCLUDE_MEMORY = re.compile(
+    rf"(?:并)?不是(?:{_REFERENCE}|{_ORDINAL}(?:记忆|候选)?|记忆|待审项)")
+
+
+def _interpret_clause(clause, external_topic=False, following=""):
     clause = _DISMISS_REPORT.sub("", clause)
     action = _control(clause)
     if (_REPORTED.search(clause) or _DOCUMENT.search(clause)
             or _OTHER_ACTOR.fullmatch(clause)):
         return _Intent(action or "skip", speaker="other")
     transfer = _TRANSPORT.search(clause)
+    if _EXTERNAL_FOCUS.fullmatch(clause) and _EXCLUDE_MEMORY.fullmatch(following):
+        return _Intent(action or "skip", target="external")
     if _EXTERNAL.fullmatch(clause) or (
             transfer and _external_transfer(clause, transfer, external_topic)):
         return _Intent(action or "skip", target="external")
@@ -287,8 +306,10 @@ def _scoped_control(text):
     mentioned = False
     direct = set()
     external_topic = False
-    for part in _clauses(outside):
-        intent = _interpret_clause(part, external_topic)
+    parts = list(_clauses(outside))
+    for index, part in enumerate(parts):
+        following = parts[index + 1] if index + 1 < len(parts) else ""
+        intent = _interpret_clause(part, external_topic, following)
         external_topic = bool(_EXTERNAL_TOPIC.search(part) and
                               not _LOCAL_TOPIC.search(part) and
                               not (intent and intent.speaker == "other"))
