@@ -1,3 +1,46 @@
+# 拾光 V0.5.7 · 再次确认与仅留本机（2026-12-19）
+
+分支 `shiguang/intent-scope`，基线 `eaa3d0a426c0c6721c41becc32a6383074dd77e1`，实现与专属测试 `f31ed49057afd95c6c83ed04c9d393078b2b5566`。仅修改解析、专属测试和本文。**开发自检完成，独立复验待办。语义分支仍有两项入口阻断。未合并、未开 PR、未发布。**
+
+## 核准与变更
+
+12 月 18 日独立复验确认上轮 8 个缺陷已修复，但新 17 项仅 9 项通过。原包 Shiguang-V0.5.7-Intent-Independent-Recheck.zip 的 SHA-256 为 `21175c3d236ad7f1af9b0f2b238fc935aab62c605914983f20787b43465cb2f7`。保持原脚本不变，分开复现语义与入口。
+
+发送动作共用一套对象和方向判断，分别识别禁止现在发送、等待本人确认后再发送、仅留本机。暂缓不删除候选。按相邻分句辨认明确排除的记忆对象，转述后另有本人指令仍须单独判断。“照常”不产生授权。保留现有队列接口，不从自由文本推断投递许可。有限规则对长距离指代、隐含条件、话题切换和未知宾语仍可能误判。
+
+| 新增独立原断言（开发侧复跑） | eaa3d0a | 本次 |
+|---|---|---|
+| defer-overnight | 旧票写入 1 行 | 暂停，0 行 |
+| no-punctuation-upload | 旧票写入 1 行 | 暂停，0 行 |
+| wait-for-consent | 误清候选 | 暂停，保留候选 |
+| keep-locally | 旧票写入 1 行 | 暂停，0 行 |
+| forward-other-client | 误清候选 | 暂停，保留候选 |
+| external-upload | 误换票 | 保留原批准 |
+| external-cancellation | 误清候选 | 保留原批准 |
+| plain-report | 误换票 | 保留原批准 |
+| 另外 9 条原对照 | 9 通过 | 9 通过 |
+
+单宿主、私有临时目录、虚构内容、随机密钥、内存接收端。暂停组重开后旧票及未审批的新票无效，内容与截止时间不变，重新批准后原事件重放不撤销新决定，仅投递一次。其他主题不受影响。原 20、13、26 项语义相关组保持通过。仓库八模块 470 通过（含新增 20），排除磁盘接收端负控 1 项。未重跑整个独立套件。各组不可简单相加。
+
+## 请独立复验方核对
+
+优先固定本次代码，用原 17 项和新措辞交叉检查再次确认、无标点、转述后追加个人要求、外部对象的正反排除、同主题多票及未审批时的“照常”。独立报告语义结果和两条并发断言，勿混用分支。复验材料 Shiguang-V0.5.7-Consent-Recheck.zip 提供原脚本和逐项开发证据。PACK 指向解压后的 tests 目录，沿用下方 12 月 18 日命令，另运行以下各组。
+
+```bash
+export PYTHONPATH=src PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1
+python -m pytest -q -s "$PACK/test_semantic_recheck_new.py"
+python -m pytest -q tests/test_shiguang_intent_scope.py -k 'wait_ or local_only'
+python -m pytest -q tests/test_shiguang_{control_scope,intent_scope,ordering,policy,queue,reapproval,selection,withdrawal}.py -k 'not test_no_disk_receiver'
+```
+
+## 仍待解决
+
+- 本分支两条入口断言前后均为 sent、1 行，期望 invalid、0 行。独立入口分支 `shiguang/entry-freeze` 已有代码 `9bf2ba3` 和交接 `43c07a2`，其 ENTRY_ARBITRATION.md 自报这两项通过，也记录了兼容性失败。该分支基于回执版，未包含本语义代码。未在此代跑或整合。
+- 回执 `9bb9c67` 维持单宿主显式票据限定通过。跨进程回拨仍可重见未持久清理的证明。查询只读，证据不明不得补写，投递后撤回不等于删除。
+- 下一步核对独立复验与简化方案，优先明确“已核实无关”和“未识别”的区别，避免将 skip 或中文提示当作许可。保留空目标、缺序、满额重放、多候选、跨主题隔离、整套回退与停收策略新鲜度。全部阻断解决、整合版经独立复验及用户确认前，不进入完整 V0.6.0 双端模拟。未连接真机或正式记忆。
+
+---
+
 # 拾光 V0.5.7 · 第七张返工单（2026-12-18）
 
 分支 `shiguang/intent-scope`，基线 `f5d66e85a1b3cd553922a9076f82d0af43f66547`，代码与测试 `5fc8073c5f6c529727cc8e225cff26426bc478a3`。本次只改解析、专属测试和本文。未合并、未发布。**开发侧语义对照已通过，等待独立复验。两项入口竞态仍阻断完整 V0.6.0 模拟。**
